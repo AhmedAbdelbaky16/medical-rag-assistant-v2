@@ -1,23 +1,13 @@
 import json
 import logging
 from pathlib import Path
-import pg8000
-from config import DB_CONFIG, PROCESSED_DIR, PROJECT_ROOT
+from config import PROCESSED_DIR, PROJECT_ROOT
+from db import get_connection
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 log = logging.getLogger(__name__)
 
 SCHEMA_PATH = PROJECT_ROOT / "sql" / "schema.sql"
-
-def get_connection():
-    return pg8000.connect(
-        host=DB_CONFIG["host"],
-        port=DB_CONFIG["port"],
-        database=DB_CONFIG["dbname"],
-        user=DB_CONFIG["user"],
-        password=DB_CONFIG["password"],
-    )
-
 
 def apply_schema(conn):
 
@@ -71,8 +61,6 @@ def load_sections(conn, drug_id: int, sections: list[dict]):
                 (drug_id, order, section["section_title"], section["text"]),
             )
 
-
-
 def load_all_drugs():
     json_files = sorted(PROCESSED_DIR.glob("*.json")) #search all JSON files in the PROCESSED_DIR directory
     if not json_files:
@@ -101,8 +89,6 @@ def load_all_drugs():
         raise
     finally:
         conn.close()
-
-
 
 if __name__ == "__main__":
     load_all_drugs()

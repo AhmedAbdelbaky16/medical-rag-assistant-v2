@@ -22,7 +22,7 @@ cd medical-rag-assistant
 - [x] Phase 1  — Data ingestion & cleaning
 - [x] Phase 2  — Database setup (Docker + Postgres)
 - [x] Phase 3  — SQL schema & structured data
-- [ ] Phase 4  — Tokenization & chunking
+- [x] Phase 4  — Tokenization & chunking
 - [ ] Phase 5  — Embeddings
 - [ ] Phase 6  — Hybrid retrieval
 - [ ] Phase 7  — Generation
@@ -113,5 +113,78 @@ docker exec -it medical-rag-db-v2 psql -U raguser -d medical_rag_v2 -c "SELECT d
 
 **Browsing the data:** either `psql` directly via the `docker exec`
 commands above, or a GUI client like [DBeaver](https://dbeaver.io/)
-(free) connecting to `localhost:5433`, database `medical_rag_v2`, using
-the credentials in `docker-compose.yml`.
+(free) connecting to `localhost:5433`, database `medical_rag_v2`,
+user `raguser`, and the password you set in `.env`.
+
+## Phase 4 — Tokenization & chunking
+
+Sections vary a lot in length — some are a sentence or two, others
+(like drug interaction or pharmacokinetics sections) run to thousands
+of words. Chunking splits long sections into smaller, focused pieces
+before embedding, since one embedding for a huge section would be a
+vague "average" of many unrelated ideas, and anything past the
+embedding model's input limit would be silently truncated.
+
+Strategy (see `src/chunking.py` for the full logic):
+- A section that fits within the max chunk size stays as one chunk,
+  untouched.
+- Longer sections are split at sentence boundaries and packed greedily
+  up to a target size, with the tail of each chunk overlapping into the
+  next one for continuity.
+- A single "sentence" that's already too long on its own (common with
+  flattened data tables that have no real sentence breaks) falls back
+  to splitting by whole words, with word-level overlap.
+
+| Setting | Value | Why |
+|---|---|---|
+| Target chunk size | 300 tokens | Focused enough for precise matching |
+| Max chunk size | 400 tokens | Safe margin under the model's 512-token limit |
+| Overlap | 50 tokens | Keeps context across chunk boundaries |
+
+Token counts use the real tokenizer of the embedding model used in
+Phase 5 (`BAAI/bge-small-en-v1.5`), so chunk sizes match what the
+model will actually see. `src/chunking.py` receives a token-counting
+function rather than the tokenizer itself, so the chunking logic is
+independent of any specific library and easy to test.
+
+### Run
+
+`load_to_db.py` must have been run first — it applies `sql/schema.sql`,
+which creates the `chunks` table and enables `pgvector`.
+
+```bash
+python src/chunk_and_load.py
+```
+
+The first run downloads the tokenizer from Hugging Face (small,
+one-time, cached afterward). The script is safe to re-run: it deletes
+each section's existing chunks before inserting new ones.
+
+> ⚠️ Re-running `load_to_db.py` deletes all chunks (and, later, their
+> embeddings) through `ON DELETE CASCADE`. Always run the pipeline in
+> order: load → chunk → embed.
+
+### Verify
+
+```bash
+docker exec medical-rag-db-v2 psql -U raguser -d medical_rag_v2 -c "SELECT COUNT(*) AS chunks, COUNT(DISTINCT section_id) AS sections, MAX(token_count) AS max_tokens, ROUND(AVG(token_count)) AS avg_tokens FROM chunks;"
+```
+
+### Results
+
+| Metric | Value |
+|---|---|
+| Sections | 21,100 |
+| Chunks | 35,800 |
+| Sections split into multiple chunks | 3,895 (~18%) |
+| Max tokens per chunk | 400 |
+| Average tokens per chunk | 191 |
+
+### Known limitation
+
+About 1% of chunks (396) are under 5 tokens — mostly sub-headings that
+the SPL format stores as standalone sections (e.g. "Data",
+"Elimination"). They were kept on purpose: chunks of 5–9 tokens include
+short but important text such as "Use the lowest effective dose for the
+patient." Their effect on retrieval will be measured in Phase 6 before
+deciding whether to filter them.

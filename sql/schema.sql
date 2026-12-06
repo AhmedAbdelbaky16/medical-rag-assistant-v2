@@ -1,6 +1,7 @@
 --   Two tables (chunks will be added later):
 --   drugs    — one row per drug (the structured facts)
 --   sections — one row per section of a drug's label (the text content)
+CREATE EXTENSION IF NOT EXISTS vector;
 
 CREATE TABLE IF NOT EXISTS drugs (
     drug_id      SERIAL PRIMARY KEY,
@@ -24,4 +25,16 @@ CREATE INDEX IF NOT EXISTS idx_sections_drug_id ON sections(drug_id);
 
 
 
+CREATE TABLE IF NOT EXISTS chunks (
+    chunk_id     SERIAL PRIMARY KEY,
+    section_id   INTEGER NOT NULL REFERENCES sections(section_id) ON DELETE CASCADE,
+    drug_id      INTEGER NOT NULL REFERENCES drugs(drug_id) ON DELETE CASCADE,
+    chunk_index  INTEGER NOT NULL,
+    chunk_text   TEXT NOT NULL,
+    token_count  INTEGER NOT NULL CHECK (token_count > 0),
+    embedding    vector(384),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (section_id, chunk_index)
+);
 
+CREATE INDEX IF NOT EXISTS idx_chunks_drug_id ON chunks(drug_id);

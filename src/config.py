@@ -20,6 +20,14 @@ DB_CONFIG = {
     "password": os.environ["POSTGRES_PASSWORD"],   # no default
 }
 
+EMBEDDING_MODEL_NAME = "BAAI/bge-small-en-v1.5"
+
+CHUNK_TARGET_TOKENS = 300
+CHUNK_MAX_TOKENS = 400
+CHUNK_OVERLAP_TOKENS = 50
+
+
+
 DRUG_LIST = [
     # --- Original core set ---
     # Common OTC pain / fever
