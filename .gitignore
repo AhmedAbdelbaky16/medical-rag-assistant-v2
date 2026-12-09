@@ -45,3 +45,6 @@ wheels/
 # OS generated files
 .DS_Store
 Thumbs.db
+
+# Downloaded ML models (fastembed cache, ~67MB, re-downloaded on first run)
+models/
