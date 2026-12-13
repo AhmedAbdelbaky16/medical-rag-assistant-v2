@@ -5,24 +5,8 @@ from fastembed import TextEmbedding
 from config import EMBEDDING_MODEL_NAME, MODEL_CACHE_DIR
 from db import get_connection
 from embed_and_load import vector_to_pg_literal
-from retrieval import SearchResult, detect_drugs, hybrid_search
+from retrieval import SearchResult, detect_drugs, hybrid_search, vector_search
 
-def pure_vector_search(conn, query_vector_literal: str, top_k: int = 5) -> list[SearchResult]:
-    
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT d.drug_name, s.section_title, c.chunk_text,
-                   c.embedding <=> %s::vector AS distance
-            FROM chunks c
-            JOIN sections s ON s.section_id = c.section_id
-            JOIN drugs d    ON d.drug_id    = c.drug_id
-            ORDER BY distance
-            LIMIT %s;
-            """,
-            (query_vector_literal, top_k),
-        )
-        return [SearchResult(*row) for row in cur.fetchall()]
 
     
 
@@ -32,7 +16,9 @@ def print_results(title: str, results: list[SearchResult]) -> None:
         print("  (no results)")
         return
     for i, r in enumerate(results, 1):
-        print(f"  {i}. [{r.drug_name} — {r.section_title}]  (distance: {r.distance:.4f})")
+        boosted = "  [boosted]" if r.score < r.distance else ""
+        print(f"  {i}. ({r.source}) [{r.drug_name} — {r.section_title}]  "
+              f"(distance: {r.distance:.4f}){boosted}")
         print(f"     {r.chunk_text[:120]}...")
 
 
@@ -54,7 +40,7 @@ def compare(question: str, top_k: int = 5) -> None:
         else:
             print("Detected drug: none (searching all drugs)")
 
-        print_results("Pure vector search (Phase 5)", pure_vector_search(conn, query_literal, top_k))
+        print_results("Pure vector search (Phase 5)", vector_search(conn, query_literal, top_k))
 
         print_results(
             "Hybrid search (Phase 6)",

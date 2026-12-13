@@ -2,7 +2,12 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-MIN_TERM_LENGTH = 4
+MIN_TERM_LENGTH = 4         
+FETCH_MULTIPLIER = 4        
+RELATED_POOL_SIZE = 50      
+RELATED_SLOTS = 2           
+CROSS_MENTION_BONUS = 0.05  
+
 
 @dataclass
 class DrugMatch:
@@ -10,23 +15,35 @@ class DrugMatch:
     drug_name: str
     matched_term: str
 
+
 @dataclass
 class SearchResult:
+    drug_id: int
     drug_name: str
     section_title: str
     chunk_text: str
-    distance: float
+    distance: float               
+    source: str = "general"       
+    score: float | None = None    
+
+    def __post_init__(self):
+        if self.score is None:
+            self.score = self.distance
+
+# ---------------------------------------------------------------- drug detection
 
 _name_index: list[tuple[str, int, str]] | None = None
 
+
 def load_drug_name_index(conn) -> list[tuple[str, int, str]]:
+    """(term, drug_id, drug_name) for every name a drug can be asked by. Cached."""
     global _name_index
     if _name_index is not None:
         return _name_index
 
     with conn.cursor() as cur:
         cur.execute("SELECT drug_id, drug_name, generic_name, source_file FROM drugs;")
-        rows = cur.fetchall() #(12, "EPIVIR", "Lamivudine", "lamivudine.xml"),
+        rows = cur.fetchall()
 
     index = []
     for drug_id, drug_name, generic_name, source_file in rows:
@@ -39,19 +56,18 @@ def load_drug_name_index(conn) -> list[tuple[str, int, str]]:
             terms.add(drug_name.lower().strip())
 
         for term in terms:
-            term = term.lower().strip()
             if len(term) >= MIN_TERM_LENGTH and term != "unknown":
                 index.append((term, drug_id, drug_name))
 
-    # Longest first, so "insulin glargine" is matched before "insulin".
-    index.sort(key=lambda t: len(t[0]), reverse=True)
+    index.sort(key=lambda t: len(t[0]), reverse=True)   # longest first
     _name_index = index
     return index
 
+
 def detect_drugs(conn, question: str) -> list[DrugMatch]:
-        
+    """Every drug named in the question; shorter names inside longer matches are ignored."""
     question_lower = question.lower()
-    taken: list[tuple[int, int, str]] = []      # (start, end, term) already matched
+    taken: list[tuple[int, int, str]] = []
     matches: dict[int, DrugMatch] = {}
 
     for term, drug_id, drug_name in load_drug_name_index(conn):
@@ -65,20 +81,74 @@ def detect_drugs(conn, question: str) -> list[DrugMatch]:
             taken.append((start, end, term))
             matches.setdefault(drug_id, DrugMatch(drug_id, drug_name, term))
 
-    return list(matches.values()) 
+    return list(matches.values())
 
-def _dedupe(rows, top_k: int) -> list[SearchResult]:
-    """Keep the first (closest) copy of each chunk text, up to top_k."""
-    results, seen = [], set()
-    for drug_name, section_title, chunk_text, distance in rows:
-        key = " ".join(chunk_text.lower().split())
+
+# ---------------------------------------------------------------- search helpers
+
+def vector_search(
+    conn, query_vector_literal: str, limit: int, drug_ids: list[int] | None = None
+) -> list[SearchResult]:
+    """
+    Nearest chunks by cosine distance. With drug_ids, filters to those drugs
+    FIRST (MATERIALIZED), then ranks exactly within them; without, searches all.
+    """
+    with conn.cursor() as cur:
+        if drug_ids:
+            cur.execute(
+                """
+                WITH candidates AS MATERIALIZED (
+                    SELECT section_id, drug_id, chunk_text, embedding
+                    FROM chunks
+                    WHERE drug_id = ANY(%s)
+                )
+                SELECT d.drug_id, d.drug_name, s.section_title, c.chunk_text,
+                       c.embedding <=> %s::vector AS distance
+                FROM candidates c
+                JOIN sections s ON s.section_id = c.section_id
+                JOIN drugs d    ON d.drug_id    = c.drug_id
+                ORDER BY distance
+                LIMIT %s;
+                """,
+                (drug_ids, query_vector_literal, limit),
+            )
+        else:
+            cur.execute(
+                """
+                SELECT d.drug_id, d.drug_name, s.section_title, c.chunk_text,
+                       c.embedding <=> %s::vector AS distance
+                FROM chunks c
+                JOIN sections s ON s.section_id = c.section_id
+                JOIN drugs d    ON d.drug_id    = c.drug_id
+                ORDER BY distance
+                LIMIT %s;
+                """,
+                (query_vector_literal, limit),
+            )
+        return [SearchResult(*row) for row in cur.fetchall()]
+
+
+def _mentions(text: str, terms: set[str]) -> bool:
+    """True if the text contains any of the terms as a whole word."""
+    text_lower = text.lower()
+    return any(re.search(rf"\b{re.escape(t)}\b", text_lower) for t in terms)
+
+
+def _dedupe(results: list[SearchResult], top_k: int) -> list[SearchResult]:
+    """Keep the first copy of each chunk text, up to top_k."""
+    kept, seen = [], set()
+    for r in results:
+        key = " ".join(r.chunk_text.lower().split())
         if key in seen:
             continue
         seen.add(key)
-        results.append(SearchResult(drug_name, section_title, chunk_text, distance))
-        if len(results) == top_k:
+        kept.append(r)
+        if len(kept) == top_k:
             break
-    return results
+    return kept
+
+
+# ---------------------------------------------------------------- hybrid search
 
 def hybrid_search(
     conn,
@@ -87,46 +157,48 @@ def hybrid_search(
     top_k: int = 5,
     drug_matches: list[DrugMatch] | None = None,
 ) -> list[SearchResult]:
-
     if drug_matches is None:
         drug_matches = detect_drugs(conn, question)
-    drug_ids = [m.drug_id for m in drug_matches]
 
-    fetch_n = top_k * 4      
+    # No drug named: plain vector search, without duplicates.
+    if not drug_matches:
+        results = vector_search(conn, query_vector_literal, top_k * FETCH_MULTIPLIER)
+        return _dedupe(results, top_k)
 
-    with conn.cursor() as cur:
-        if drug_ids:
+    named_ids = {m.drug_id for m in drug_matches}
+    named_terms = {m.matched_term for m in drug_matches} #{"ibuprofen", "warfarin"}
 
-            cur.execute(
-                """
-                WITH candidates AS MATERIALIZED (
-                    SELECT section_id, drug_id, chunk_text, embedding
-                    FROM chunks
-                    WHERE drug_id = ANY(%s)
-                )
-                SELECT d.drug_name, s.section_title, c.chunk_text,
-                       c.embedding <=> %s::vector AS distance
-                FROM candidates c
-                JOIN sections s ON s.section_id = c.section_id
-                JOIN drugs d    ON d.drug_id    = c.drug_id
-                ORDER BY distance
-                LIMIT %s;
-                """,
-                (drug_ids, query_vector_literal, fetch_n),
-            )
-        else:
-            cur.execute(
-                """
-                SELECT d.drug_name, s.section_title, c.chunk_text,
-                       c.embedding <=> %s::vector AS distance
-                FROM chunks c
-                JOIN sections s ON s.section_id = c.section_id
-                JOIN drugs d    ON d.drug_id    = c.drug_id
-                ORDER BY distance
-                LIMIT %s;
-                """,
-                (query_vector_literal, fetch_n),
-            )
-        rows = cur.fetchall()
+    # 1. One pool per named drug, with a boost for chunks naming another named drug.
+    pools = []
+    for match in drug_matches:
+        pool = vector_search(
+            conn, query_vector_literal, top_k * FETCH_MULTIPLIER, drug_ids=[match.drug_id]
+        )
+        other_terms = named_terms - {match.matched_term}
+        for r in pool:
+            r.source = "drug"
+            if other_terms and _mentions(r.chunk_text, other_terms):
+                r.score = r.distance - CROSS_MENTION_BONUS
+        pool.sort(key=lambda r: r.score)
+        pools.append(_dedupe(pool, top_k))
 
-    return _dedupe(rows, top_k)
+    # 2. Related chunks: other drugs whose text mentions a named drug.
+    related = [
+        r for r in vector_search(conn, query_vector_literal, RELATED_POOL_SIZE)
+        if r.drug_id not in named_ids and _mentions(r.chunk_text, named_terms)
+    ]
+    for r in related:
+        r.source = "related"
+    related = _dedupe(related, RELATED_SLOTS)
+
+    # 3. Fill the remaining slots round-robin across the drug pools.
+    own_slots = top_k - len(related)
+    picked = []
+    for i in range(top_k):
+        for pool in pools:
+            if i < len(pool) and len(picked) < own_slots:
+                picked.append(pool[i])
+
+    # Final ranking by score, without duplicates.
+    combined = sorted(picked + related, key=lambda r: r.score)
+    return _dedupe(combined, top_k)
