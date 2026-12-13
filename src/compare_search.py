@@ -40,7 +40,10 @@ def compare(question: str, top_k: int = 5) -> None:
         else:
             print("Detected drug: none (searching all drugs)")
 
-        print_results("Pure vector search (Phase 5)", vector_search(conn, query_literal, top_k))
+        print_results(
+            "Pure vector search (Phase 5)",
+            vector_search(conn, query_literal, top_k, exclude_packaging=False),
+        )
 
         print_results(
             "Hybrid search (Phase 6)",

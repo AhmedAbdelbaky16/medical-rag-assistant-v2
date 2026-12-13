@@ -24,7 +24,7 @@ cd medical-rag-assistant
 - [x] Phase 3  — SQL schema & structured data
 - [x] Phase 4  — Tokenization & chunking
 - [x] Phase 5  — Embeddings
-- [ ] Phase 6  — Hybrid retrieval
+- [x] Phase 6  — Hybrid retrieval
 - [ ] Phase 7  — Generation
 - [ ] Phase 8  — Backend API
 - [ ] Phase 9  — Frontend
@@ -295,3 +295,106 @@ Some sections got the label's "Highlights" disclaimer as their title
 It doesn't affect embeddings, since titles aren't part of the chunk
 text, but should be cleaned up in the parser before titles are shown to
 users in Phase 7.
+
+## Phase 6 — Hybrid retrieval
+
+"Hybrid" here means **drug-name detection + vector similarity**: the
+question's drug names steer which chunks compete, and vector distance
+ranks them. (No keyword/BM25 ranking yet.)
+
+### The problem (found in Phase 5 testing)
+
+Pure vector search ranks by overall meaning, so the topic of a question
+can outweigh the drug it names. Asking *"what to do in case of
+acetaminophen overdose?"* returned the generic *"In case of overdose, get
+medical help or contact a Poison Control Center"* sentence from unrelated
+OTC products — 4 of the top 5 results were the same boilerplate.
+
+### How it evolved (each step measured with `compare_search.py`)
+
+**Iteration 1 — strict drug filter.** Detect drug names in the question,
+filter to that drug's chunks *before* ranking, and drop duplicate texts.
+Fixed the boilerplate problem, but testing showed it was too strict:
+- *Acetaminophen overdose:* dropped **Acetylcysteine**, the antidote,
+  because it is a different drug.
+- *Ibuprofen with warfarin:* all 5 results came from the warfarin label,
+  and the clearest answer ("warfarin and NSAIDs on GI bleeding are
+  synergistic") — found in other NSAID labels — was filtered out.
+
+**Iteration 2 — mix of sources.**
+- One pool per named drug, so no single drug takes every slot.
+- **Related chunks:** up to 2 results from *other* drugs, but only if
+  their text names a queried drug. This keeps the antidote and
+  class-wide warnings, while boilerplate (which names no drug) stays out.
+- **Cross-mention boost:** chunks that also name another queried drug
+  rank higher — the core of an interaction question.
+
+Testing showed round-robin forced weak filler in: a children's ibuprofen
+label contributed an allergy alert and its box text (NDC code, pack size).
+
+**Iteration 3 — quality threshold + packaging filter.**
+- Each named drug is guaranteed only its single best chunk; any extra
+  slots go to the closest remaining chunks across all drugs, and only if
+  they are within `QUALITY_MARGIN` (0.06) of the best result. A query can
+  return fewer than 5 results rather than pad with weak ones.
+- Packaging sections ("Principal Display Panel", "Package Label") are
+  excluded from search.
+
+### Results
+
+| Question | Pure vector search | Hybrid (iteration 3) |
+|---|---|---|
+| acetaminophen overdose | Antidote found, plus unrelated OTC boilerplate | Antidote (related) + the product's overdose and liver warnings; no boilerplate |
+| ibuprofen with warfarin | Interaction answer found, plus a "See Table 2" fragment | Interaction answer first, both drugs represented, and the warfarin label's "7.3 Drugs that Increase Bleeding Risk" section surfaced by the boost |
+| "is this drug safe during pregnancy?" (no drug named) | Pregnancy sections from various drugs | Same — falls back to plain search with deduplication |
+
+### How it works
+
+```
+question
+  → detect drug names (generic, DailyMed search name, one-word brand),
+    longest match first, read from the drugs table — no hand-kept list
+  → no drug named?   vector search + dedupe
+  → drug(s) named:
+       pool per drug (filtered first, then ranked exactly)
+         + boost for chunks naming another queried drug
+       related chunks: other drugs whose text names a queried drug (max 2)
+       best chunk per drug guaranteed; extra slots within the quality margin
+  → rank by score, dedupe, top 5
+```
+
+Tunable settings live at the top of `src/retrieval.py`
+(`RELATED_SLOTS`, `CROSS_MENTION_BONUS`, `QUALITY_MARGIN`, ...). They were
+tuned on a handful of questions and should be checked against a larger
+evaluation set.
+
+### Run
+
+From the project root:
+
+```bash
+python src/compare_search.py "can I take ibuprofen with warfarin?"
+```
+
+Prints the detected drugs, then pure vector search and hybrid search side
+by side. Each hybrid result is labelled `(drug)`, `(related)` or
+`(general)`, and `[boosted]` marks a cross-mention boost.
+
+### Known limitations
+
+- **The boost matches drug names, not drug classes.** Labels often say
+  "NSAIDs" or "anticoagulants" rather than "ibuprofen" or "warfarin", so
+  many relevant chunks get no boost. A drug-class dictionary would help.
+- **Name detection is exact.** Misspellings ("ibuprophen") and non-US
+  names ("paracetamol") are not detected, and the search silently falls
+  back to unfiltered results. Fuzzy matching or a synonym list would help.
+- **Multi-word brand names are skipped** on purpose, because many are
+  ordinary phrases ("Pain Relief", "Sinus Congestion") that would filter
+  unrelated questions to one product.
+- **Label choice from Phase 1 limits answers.** Ibuprofen is represented
+  by a children's oral suspension, so adult-focused questions get weaker
+  ibuprofen results.
+- **Ambiguous questions** ("is *this* drug safe...?") have no drug to
+  detect; resolving them needs conversation context (Phase 7).
+- **Ranking within a drug is still plain vector similarity.** A reranker
+  could improve which section of the right label comes first.

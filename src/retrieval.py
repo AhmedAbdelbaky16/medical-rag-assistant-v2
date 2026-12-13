@@ -7,7 +7,8 @@ FETCH_MULTIPLIER = 4
 RELATED_POOL_SIZE = 50      
 RELATED_SLOTS = 2           
 CROSS_MENTION_BONUS = 0.05  
-
+QUALITY_MARGIN = 0.06  
+EXCLUDED_SECTION_PATTERNS = ["%principal display panel%", "%package label%"]
 
 @dataclass
 class DrugMatch:
@@ -87,12 +88,19 @@ def detect_drugs(conn, question: str) -> list[DrugMatch]:
 # ---------------------------------------------------------------- search helpers
 
 def vector_search(
-    conn, query_vector_literal: str, limit: int, drug_ids: list[int] | None = None
+    conn,
+    query_vector_literal: str,
+    limit: int,
+    drug_ids: list[int] | None = None,
+    exclude_packaging: bool = True,
 ) -> list[SearchResult]:
     """
     Nearest chunks by cosine distance. With drug_ids, filters to those drugs
     FIRST (MATERIALIZED), then ranks exactly within them; without, searches all.
+    Packaging sections (box text: NDC codes, pack sizes) are skipped by default.
     """
+    patterns = EXCLUDED_SECTION_PATTERNS if exclude_packaging else []
+
     with conn.cursor() as cur:
         if drug_ids:
             cur.execute(
@@ -107,10 +115,11 @@ def vector_search(
                 FROM candidates c
                 JOIN sections s ON s.section_id = c.section_id
                 JOIN drugs d    ON d.drug_id    = c.drug_id
+                WHERE NOT (s.section_title ILIKE ANY(%s::text[]))
                 ORDER BY distance
                 LIMIT %s;
                 """,
-                (drug_ids, query_vector_literal, limit),
+                (drug_ids, query_vector_literal, patterns, limit),
             )
         else:
             cur.execute(
@@ -120,10 +129,11 @@ def vector_search(
                 FROM chunks c
                 JOIN sections s ON s.section_id = c.section_id
                 JOIN drugs d    ON d.drug_id    = c.drug_id
+                WHERE NOT (s.section_title ILIKE ANY(%s::text[]))
                 ORDER BY distance
                 LIMIT %s;
                 """,
-                (query_vector_literal, limit),
+                (query_vector_literal, patterns, limit),
             )
         return [SearchResult(*row) for row in cur.fetchall()]
 
@@ -191,13 +201,21 @@ def hybrid_search(
         r.source = "related"
     related = _dedupe(related, RELATED_SLOTS)
 
-    # 3. Fill the remaining slots round-robin across the drug pools.
+    # 3. Each named drug is guaranteed its best chunk. Remaining slots go to the
+    #    closest leftover chunks overall, but only if they are close enough to
+    #    the best result found, so a weak label can't fill slots with filler.
     own_slots = top_k - len(related)
-    picked = []
-    for i in range(top_k):
-        for pool in pools:
-            if i < len(pool) and len(picked) < own_slots:
-                picked.append(pool[i])
+    picked = [pool[0] for pool in pools if pool][:own_slots]
+
+    best_scores = [r.score for r in related] + [r.score for r in picked]
+    best = min(best_scores, default=None)
+    threshold = best + QUALITY_MARGIN if best is not None else float("inf")
+
+    extras = sorted(
+        (r for pool in pools for r in pool[1:] if r.score <= threshold),
+        key=lambda r: r.score,
+    )
+    picked += extras[: own_slots - len(picked)]
 
     # Final ranking by score, without duplicates.
     combined = sorted(picked + related, key=lambda r: r.score)
