@@ -41,9 +41,19 @@ def ask(question: str, top_k: int = 5, run_faithfulness_check: bool = True) -> N
         print("⚠️  The model's response couldn't be parsed.\n")
 
     print(f"Answer: {response['answer']}\n")
+    
 
     if response["sufficient_context"] is False:
         print("⚠️  Model flagged: the sources may not fully answer this question.\n")
+
+    if (
+        response["answer"]
+        and not response["parse_error"]
+        and not response["cited_sources"]
+        and response["sufficient_context"] is not False
+    ):
+        print("⚠️  Citation check: the answer cites no sources — "
+              "its claims cannot be traced.\n")
 
     reassuring = find_reassuring_language(response["answer"])
     if reassuring:

@@ -34,6 +34,7 @@ def find_reassuring_language(answer: str) -> list[str]:
             found.append(match.group(0))
     return found
 
+
 # ---------------------------------------------------------------- prompts
 
 # The "risks" field is not shown to the user. Asking the model to write the
@@ -114,6 +115,7 @@ def _call_deepseek(system_prompt: str, user_prompt: str) -> str:
                 {"role": "user", "content": user_prompt},
             ],
             "response_format": {"type": "json_object"},
+            "thinking": {"type": "disabled"},
             "temperature": 0,
             "stream": False,
         },
@@ -142,7 +144,7 @@ def build_context(results: list[SearchResult]) -> tuple[str, list[SearchResult]]
     """
     included: list[SearchResult] = []
     total_words = 0
-    for r in results:                     # already ordered, closest first
+    for r in results:                     # already ranked by hybrid_search (best first)
         chunk_words = len(r.chunk_text.split())
         if total_words + chunk_words > MAX_CONTEXT_WORDS and included:
             break
@@ -157,16 +159,43 @@ def build_context(results: list[SearchResult]) -> tuple[str, list[SearchResult]]
     return "\n".join(lines), included
 
 
-# ---------------------------------------------------------------- generation
+# ---------------------------------------------------------------- parsing
+
+CITATION_PATTERN = re.compile(
+    r"\bSources?\s+(\d+(?:\s*(?:,|and|&|-|–)\s*\d+)*)",
+    re.IGNORECASE,
+)
+
+
+def extract_cited_sources(text: str, n_sources: int) -> list[int]:
+    """Return source numbers actually cited in the text, in order of first appearance."""
+    cited = []
+    for match in CITATION_PATTERN.finditer(text):
+        for start, end, single in re.findall(r"(\d+)\s*[-–]\s*(\d+)|(\d+)", match.group(1)):
+            numbers = range(int(start), int(end) + 1) if start else [int(single)]
+            for n in numbers:
+                if 1 <= n <= n_sources and n not in cited:
+                    cited.append(n)
+    return cited
+
+
+def _load_json_object(raw_content: str) -> dict:
+    """Parse raw text as a JSON object; raise ValueError if it isn't one."""
+    data = json.loads(raw_content)        # JSONDecodeError is a subclass of ValueError
+    if not isinstance(data, dict):
+        raise ValueError("response is not a JSON object")
+    return data
+
 
 def parse_generation_response(raw_content: str, n_sources: int) -> dict:
     """
     Parse the model's JSON defensively: models sometimes return invalid JSON,
-    extra text, missing fields, or source numbers as strings.
+    extra text, missing or null fields, or source numbers as strings.
+    Cited sources are taken from the answer text itself, not from the model's list.
     """
     try:
-        data = json.loads(raw_content)
-    except json.JSONDecodeError:
+        data = _load_json_object(raw_content)
+    except ValueError:
         log.warning(f"Model returned invalid JSON: {raw_content[:200]}")
         return {
             "risks": "",
@@ -176,22 +205,38 @@ def parse_generation_response(raw_content: str, n_sources: int) -> dict:
             "parse_error": True,
         }
 
-    cited = []
-    for c in data.get("cited_sources", []):
+    answer = str(data.get("answer") or "").strip()
+    cited = extract_cited_sources(answer, n_sources)
+
+    # The model's own list, cleaned — used only to log disagreements
+    raw_cited = data.get("cited_sources")
+    if not isinstance(raw_cited, list):
+        raw_cited = []
+    model_cited = []
+    for c in raw_cited:
         try:
             n = int(c)
         except (TypeError, ValueError):
             continue
-        if 1 <= n <= n_sources and n not in cited:
-            cited.append(n)
+        if 1 <= n <= n_sources and n not in model_cited:
+            model_cited.append(n)
+
+    if set(model_cited) != set(cited):
+        log.info(
+            f"Model listed sources {model_cited}, "
+            f"answer text cites {cited} — using answer text"
+        )
 
     return {
-        "risks": data.get("risks", ""),
-        "answer": data.get("answer", ""),
+        "risks": str(data.get("risks") or ""),
+        "answer": answer,
         "cited_sources": cited,
         "sufficient_context": data.get("sufficient_context"),
         "parse_error": False,
     }
+
+
+# ---------------------------------------------------------------- generation
 
 def generate_answer(question: str, results: list[SearchResult]) -> dict:
     context, included = build_context(results)
@@ -209,7 +254,7 @@ def generate_answer(question: str, results: list[SearchResult]) -> dict:
 
     user_prompt = f"Sources:\n{context}\nQuestion: {question}"
     raw = call_llm(SYSTEM_PROMPT, user_prompt)
-    log.debug(f"Raw response: {raw!r}")  
+    log.debug(f"Raw response: {raw!r}")
     parsed = parse_generation_response(raw, len(included))
     parsed["sources"] = included
     parsed["context"] = context          # reused by the faithfulness check
@@ -223,11 +268,11 @@ def check_faithfulness(answer: str, context: str) -> dict:
     user_prompt = f"Sources:\n{context}\nAnswer to check: {answer}"
     try:
         raw = call_llm(FAITHFULNESS_SYSTEM_PROMPT, user_prompt)
-        data = json.loads(raw)
-        return {
-            "supported": data.get("supported"),
-            "explanation": data.get("explanation", ""),
-        }
-    except (requests.RequestException, json.JSONDecodeError) as e:
+        data = _load_json_object(raw)
+    except (requests.RequestException, ValueError) as e:
         log.warning(f"Faithfulness check failed: {e}")
         return {"supported": None, "explanation": "Faithfulness check unavailable."}
+    return {
+        "supported": data.get("supported"),
+        "explanation": str(data.get("explanation") or ""),
+    }
