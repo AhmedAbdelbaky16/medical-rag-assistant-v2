@@ -30,6 +30,20 @@ EMBEDDING_DIM = 384
 EMBEDDING_BATCH_SIZE = 32
 MODEL_CACHE_DIR = PROJECT_ROOT / "models"
 
+# Generation
+
+LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "ollama")
+
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3:4b-instruct")
+
+DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "")
+DEEPSEEK_BASE_URL = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+DEEPSEEK_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
+
+LLM_TIMEOUT = int(os.environ.get("LLM_TIMEOUT", "300"))              # seconds; local models on CPU can be slow
+MAX_CONTEXT_WORDS = 1500       # rough cap on how much retrieved text goes into the prompt
+
 DRUG_LIST = [
     # --- Original core set ---
     # Common OTC pain / fever

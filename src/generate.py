@@ -1,0 +1,233 @@
+import json
+import logging
+import re
+import requests
+
+from config import (
+    LLM_PROVIDER,
+    OLLAMA_BASE_URL,
+    OLLAMA_MODEL,
+    DEEPSEEK_API_KEY,
+    DEEPSEEK_BASE_URL,
+    DEEPSEEK_MODEL,
+    LLM_TIMEOUT,
+    MAX_CONTEXT_WORDS,
+)
+from retrieval import SearchResult
+
+log = logging.getLogger(__name__)
+
+REASSURING_PATTERNS = [
+    r"\byes,? you can\b",
+    r"\bit is (generally )?safe\b",
+    r"\bis safe to\b",
+    r"\bno (known )?(risk|interaction)s?\b",
+]
+
+
+def find_reassuring_language(answer: str) -> list[str]:
+    """Return the reassuring phrases found in the answer (case-insensitive)."""
+    found = []
+    for pattern in REASSURING_PATTERNS:
+        match = re.search(pattern, answer, flags=re.IGNORECASE)
+        if match:
+            found.append(match.group(0))
+    return found
+
+# ---------------------------------------------------------------- prompts
+
+# The "risks" field is not shown to the user. Asking the model to write the
+# risks first steers a small model away from opening with "Yes, you can";
+# the answer itself already starts with those risks.
+
+SYSTEM_PROMPT = """You are a medical information assistant. Answer the user's \
+question using ONLY the information in the numbered sources provided. \
+Do not use any outside knowledge.
+
+Rules:
+- Use every source that is relevant to the question, not only the closest one.
+- Every claim must be traceable to a source, and every source you use must be \
+listed in cited_sources, including sources for advice and recommendations.
+- Never say that something is safe, allowed, or okay ("yes, you can") unless a \
+source says so explicitly.
+- If the sources do not contain enough information, say so clearly. Do not guess.
+- Do not give personal medical advice. When the question is about the user's own \
+situation, remind them to consult a doctor or pharmacist.
+
+Respond with ONLY a JSON object with these fields, in this order:
+- "risks": the risks, warnings, or cautions the sources give that relate to the \
+question. Use an empty string if the sources give none.
+- "answer": the complete answer. If "risks" is not empty, start the answer with \
+those risks.
+- "cited_sources": the numbers of every source you used.
+- "sufficient_context": false if the sources do not adequately answer the question.
+
+Example shape:
+{"risks": "Source 2 warns that ...", "answer": "The sources warn that ... They also state that ...", "cited_sources": [1, 2], "sufficient_context": true}
+"""
+
+FAITHFULNESS_SYSTEM_PROMPT = """You check whether an answer is fully supported \
+by the given sources. Respond with ONLY a JSON object:
+{"supported": true, "explanation": "brief reason"}
+
+"supported" is false if the answer contains any claim not backed by the sources.
+Pay special attention to reassuring statements (for example "yes, you can" or \
+"it is safe"): they count as claims and must be explicitly supported.
+"""
+
+
+# ---------------------------------------------------------------- model call
+
+def model_name() -> str:
+    return OLLAMA_MODEL if LLM_PROVIDER == "ollama" else DEEPSEEK_MODEL
+
+
+def _call_ollama(system_prompt: str, user_prompt: str) -> str:
+    response = requests.post(
+        f"{OLLAMA_BASE_URL}/api/chat",
+        json={
+            "model": OLLAMA_MODEL,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "format": "json",
+            "stream": False,
+            "options": {"temperature": 0},
+        },
+        timeout=LLM_TIMEOUT,
+    )
+    response.raise_for_status()
+    return response.json()["message"]["content"]
+
+
+def _call_deepseek(system_prompt: str, user_prompt: str) -> str:
+    if not DEEPSEEK_API_KEY:
+        raise RuntimeError("DEEPSEEK_API_KEY is not set in .env")
+    response = requests.post(
+        f"{DEEPSEEK_BASE_URL}/chat/completions",
+        headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}"},
+        json={
+            "model": DEEPSEEK_MODEL,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "response_format": {"type": "json_object"},
+            "temperature": 0,
+            "stream": False,
+        },
+        timeout=LLM_TIMEOUT,
+    )
+    response.raise_for_status()
+    return response.json()["choices"][0]["message"]["content"]
+
+
+def call_llm(system_prompt: str, user_prompt: str) -> str:
+    """Send one chat request to the configured provider; return the raw text reply."""
+    if LLM_PROVIDER == "ollama":
+        return _call_ollama(system_prompt, user_prompt)
+    if LLM_PROVIDER == "deepseek":
+        return _call_deepseek(system_prompt, user_prompt)
+    raise ValueError(f"Unknown LLM_PROVIDER: {LLM_PROVIDER!r} (use 'ollama' or 'deepseek')")
+
+
+# ---------------------------------------------------------------- context
+
+def build_context(results: list[SearchResult]) -> tuple[str, list[SearchResult]]:
+    """
+    Format retrieved chunks as numbered sources for the prompt, dropping the
+    lowest-ranked ones if the total would exceed MAX_CONTEXT_WORDS.
+    Returns (context_text, results_actually_included).
+    """
+    included: list[SearchResult] = []
+    total_words = 0
+    for r in results:                     # already ordered, closest first
+        chunk_words = len(r.chunk_text.split())
+        if total_words + chunk_words > MAX_CONTEXT_WORDS and included:
+            break
+        included.append(r)
+        total_words += chunk_words
+
+    lines = []
+    for i, r in enumerate(included, 1):
+        lines.append(f"[Source {i}: {r.drug_name} — {r.section_title}]")
+        lines.append(r.chunk_text)
+        lines.append("")
+    return "\n".join(lines), included
+
+
+# ---------------------------------------------------------------- generation
+
+def parse_generation_response(raw_content: str, n_sources: int) -> dict:
+    """
+    Parse the model's JSON defensively: models sometimes return invalid JSON,
+    extra text, missing fields, or source numbers as strings.
+    """
+    try:
+        data = json.loads(raw_content)
+    except json.JSONDecodeError:
+        log.warning(f"Model returned invalid JSON: {raw_content[:200]}")
+        return {
+            "risks": "",
+            "answer": "The model returned an invalid response. Please try again.",
+            "cited_sources": [],
+            "sufficient_context": False,
+            "parse_error": True,
+        }
+
+    cited = []
+    for c in data.get("cited_sources", []):
+        try:
+            n = int(c)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= n <= n_sources and n not in cited:
+            cited.append(n)
+
+    return {
+        "risks": data.get("risks", ""),
+        "answer": data.get("answer", ""),
+        "cited_sources": cited,
+        "sufficient_context": data.get("sufficient_context"),
+        "parse_error": False,
+    }
+
+def generate_answer(question: str, results: list[SearchResult]) -> dict:
+    context, included = build_context(results)
+
+    if not included:
+        return {
+            "risks": "",
+            "answer": "No relevant information was found for this question.",
+            "cited_sources": [],
+            "sufficient_context": False,
+            "parse_error": False,
+            "sources": [],
+            "context": "",
+        }
+
+    user_prompt = f"Sources:\n{context}\nQuestion: {question}"
+    raw = call_llm(SYSTEM_PROMPT, user_prompt)
+    log.debug(f"Raw response: {raw!r}")  
+    parsed = parse_generation_response(raw, len(included))
+    parsed["sources"] = included
+    parsed["context"] = context          # reused by the faithfulness check
+    return parsed
+
+
+# ---------------------------------------------------------------- faithfulness
+
+def check_faithfulness(answer: str, context: str) -> dict:
+    """Second call: is every claim in the answer backed by the sources?"""
+    user_prompt = f"Sources:\n{context}\nAnswer to check: {answer}"
+    try:
+        raw = call_llm(FAITHFULNESS_SYSTEM_PROMPT, user_prompt)
+        data = json.loads(raw)
+        return {
+            "supported": data.get("supported"),
+            "explanation": data.get("explanation", ""),
+        }
+    except (requests.RequestException, json.JSONDecodeError) as e:
+        log.warning(f"Faithfulness check failed: {e}")
+        return {"supported": None, "explanation": "Faithfulness check unavailable."}
