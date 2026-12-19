@@ -556,3 +556,124 @@ Prints the detected drugs, the answer, any warnings, the sources
 - **Privacy and cost with an API provider.** The sources and the
   question leave the machine; usage is billed per token. With Ollama,
   nothing leaves the machine and there is no cost.
+
+  ## Improvement — Contextual embeddings
+
+### The problem (found while testing Phase 7)
+
+Asked *"what are the uses of acetaminophen?"*, the model answered that the
+sources did not cover it. The label does have **Uses** and **Purpose**
+sections, but neither was retrieved. Their text never says "uses" or the
+drug's name:
+
+> • temporarily relieves minor aches and pains due to: • the common cold
+> • headache • backache ...
+
+A reader sees the heading and the product name above that list; the
+embedding did not, because each chunk was embedded on its own.
+
+### Diagnosis (before changing anything)
+
+1. **SQL** confirmed both sections exist and each has a chunk — so parsing,
+   chunking and loading were fine; ranking was the problem.
+2. **A one-chunk test** compared the question's distance to the stored
+   embedding with its distance to the same chunk embedded with a header:
+
+| Section | Stored embedding | With header | 5th result retrieved |
+|---|---|---|---|
+| Uses | 0.3540 | **0.2019** | 0.3266 |
+| Purpose | 0.3424 | **0.2258** | 0.3266 |
+
+Without the header both were outside the top 5; with it, **Uses** was
+closer than any chunk that had been retrieved.
+
+### The fix
+
+**1. Embed each chunk with a header** naming the drug and section:
+
+```
+Acetaminophen (equate pain reliever) — Uses
+- temporarily relieves minor aches and pains due to: ...
+```
+
+Only the embedded text changes. `chunk_text` in the database is unchanged.
+
+**2. Show the model the same name.** With the first fix the right chunks
+came back, but the model still said the sources did not cover
+acetaminophen: every source was labelled `equate pain reliever`, and the
+drug-name index that knows they are the same drug is used only to filter
+the search, never shown to the model. Sources in the prompt (and in the
+printed sources) are now labelled with the generic name too:
+`[Source 1: Acetaminophen (equate pain reliever) — Uses]`.
+
+Both use one function, `format_drug_name()` in `src/drug_names.py`, so the
+embedding and the prompt always name a drug the same way.
+
+**3. Safer search results.** `vector_search` builds each `SearchResult`
+by field name instead of `SearchResult(*row)`. Adding `generic_name` to the
+query by position would have silently put it in the wrong field.
+
+### Results
+
+Same five questions, hybrid search, before and after re-embedding:
+
+| Question | Before | After |
+|---|---|---|
+| uses of acetaminophen | Uses and Purpose not retrieved | **Uses #1, Purpose #2** |
+| max daily dose of ibuprofen | Directions not retrieved; 3 weak results | **Directions retrieved** |
+| ibuprofen with warfarin | "7.3 Drugs that Increase Bleeding Risk" at #4 | **at #1**; interaction answer still included |
+| is this drug safe during pregnancy? | Five pregnancy sections | Five pregnancy sections |
+| acetaminophen overdose | Poison Control, antidote, liver warning | Poison Control **#1**, antidote, Directions — **liver warning lost** (see limitations) |
+
+Pure vector search improved too: for the overdose question it now returns
+the product's own overdose warning first, instead of the same sentence
+from an unrelated OTC product.
+
+On ten further questions (uses, side effects, dosage, an alcohol
+interaction, pregnancy, storage, what to avoid, a misspelling, a non-US
+name, and an off-topic question), retrieval returned the relevant sections
+for every correctly named drug. *"What is paracetamol used for?"* found the
+acetaminophen label with no drug detected — the embedding model treats the
+two names as close in meaning, and the header puts "Acetaminophen" in the
+embedded text.
+
+### Run
+
+Re-embed every chunk after changing `build_embedding_text`:
+
+```bash
+python src/embed_and_load.py --rebuild
+```
+
+`--rebuild` drops the similarity index, clears all embeddings, embeds every
+chunk and rebuilds the index. If the run stops part-way, run it again
+**without** `--rebuild`: it embeds only the chunks still missing an
+embedding. Without the flag the script embeds only new chunks, as before.
+
+### Known limitations
+
+- **The liver warning dropped out of the overdose results.** Its distance
+  rose from 0.2414 to 0.2547, while the best result improved from 0.1885 to
+  0.1833, which tightened the quality cutoff (best + 0.06) to 0.2433. The
+  "Warnings" header says nothing about overdose, while competing chunks
+  mention it in their text. Widening `QUALITY_MARGIN` to 0.07 would not be
+  enough (cutoff 0.2533); it would take 0.08 and affect every question. A
+  better fix is to split mixed "Warnings" sections into their sub-warnings
+  (Liver warning, Allergy alert, ...), which would also fix the Phase 7
+  limitation of unrelated warnings sharing one chunk.
+- **Very short chunks are dominated by the header.** "ask a health
+  professional before use" (6 words) now ranks for almost any question
+  about that drug.
+- **With no drug detected, labels mix.** The paracetamol question also
+  retrieved the children's ibuprofen "Uses" section, and the answer
+  attributed ibuprofen's uses (flu, sore throat) to paracetamol. The
+  faithfulness check passed it: it checks that a claim is in the sources,
+  not that it is about the drug asked about. A synonym list
+  (paracetamol → acetaminophen) would let detection filter to the right
+  label.
+- **Answers still have no in-text citations** with the local model (see
+  Phase 7), which would have made the paracetamol mix-up visible.
+- **Off-topic questions still reach the model.** *"What is the capital of
+  France?"* returned chunks at distance ~0.53 (medical questions: ~0.11–0.30)
+  and the model correctly declined; a distance cutoff could answer this
+  without a model call.
