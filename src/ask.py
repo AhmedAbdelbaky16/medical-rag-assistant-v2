@@ -1,6 +1,7 @@
 import logging
 import sys
 
+import requests
 from fastembed import TextEmbedding
 
 from config import EMBEDDING_MODEL_NAME, MODEL_CACHE_DIR, LLM_PROVIDER
@@ -33,7 +34,15 @@ def ask(question: str, top_k: int = 5, run_faithfulness_check: bool = True) -> N
         return
 
     print(f"Generating answer with {LLM_PROVIDER} ({model_name()})...")
-    response = generate_answer(question, results)
+    try:
+        response = generate_answer(question, results)
+    except requests.ConnectionError:
+        print(f"\n⚠️  Could not reach {LLM_PROVIDER}. "
+              f"Is it running / is the network available?")
+        return
+    except (requests.RequestException, RuntimeError, ValueError) as e:
+        print(f"\n⚠️  Could not generate an answer: {e}")
+        return
 
     print(f"\n{'=' * 60}\nQuestion: {question}\n{'=' * 60}\n")
 
