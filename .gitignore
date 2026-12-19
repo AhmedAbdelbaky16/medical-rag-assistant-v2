@@ -48,3 +48,6 @@ Thumbs.db
 
 # Downloaded ML models (fastembed cache, ~67MB, re-downloaded on first run)
 models/
+
+# Local evaluation snapshots (before/after comparisons)
+eval_runs/
