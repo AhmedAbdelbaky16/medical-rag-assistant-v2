@@ -25,7 +25,7 @@ cd medical-rag-assistant
 - [x] Phase 4  — Tokenization & chunking
 - [x] Phase 5  — Embeddings
 - [x] Phase 6  — Hybrid retrieval
-- [ ] Phase 7  — Generation
+- [x] Phase 7  — Generation
 - [ ] Phase 8  — Backend API
 - [ ] Phase 9  — Frontend
 - [ ] Phase 10 — Docker Compose (full stack)
@@ -398,3 +398,161 @@ by side. Each hybrid result is labelled `(drug)`, `(related)` or
   detect; resolving them needs conversation context (Phase 7).
 - **Ranking within a drug is still plain vector similarity.** A reranker
   could improve which section of the right label comes first.
+
+## Phase 7 — Answer generation
+
+Retrieval finds the right label text; generation turns it into an answer.
+The pipeline is **Retrieve → Augment → Generate**: the top chunks from
+Phase 6 are numbered as sources, placed in the prompt with the question,
+and the model must answer from those sources only, as JSON.
+
+### One pipeline, any model
+
+The model is a setting, not a code change. `call_llm()` in
+`src/generate.py` is the only place that talks to a model, and
+`LLM_PROVIDER` in `.env` picks which one:
+
+| Provider | Where it runs | Model used | Trade-off |
+|---|---|---|---|
+| `ollama` | Your machine (Ollama) | `qwen3:4b-instruct` | Free and private — nothing leaves the machine; slower, weaker model |
+| `deepseek` | DeepSeek API | `deepseek-flash` | Stronger and faster; costs a fraction of a cent per question, and the prompt (sources + question) is sent over the internet |
+
+Retrieval, parsing and all safety checks are shared, so switching
+providers changes only who writes the answer.
+
+**Adding another API** means one small function next to `_call_ollama`
+and `_call_deepseek`, plus one line in `call_llm`. DeepSeek uses the
+OpenAI-compatible `/chat/completions` format, so `_call_deepseek` is a
+starting point for most hosted models (OpenAI, Groq, Together, ...):
+change the base URL, key and model name, and remove the DeepSeek-only
+`thinking` parameter.
+
+### How it evolved (each step tested on the same two questions)
+
+**Iteration 1 — answer from sources, as JSON.** A system prompt with
+rules (use only the sources, cite them, never call something safe unless
+a source says so), `temperature 0`, and JSON output. Asked *"can I take
+ibuprofen while on warfarin?"*, the small local model opened with
+**"Yes, you can"** — and the faithfulness check passed it.
+
+**Iteration 2 — safety by structure, not by more rules.**
+- A hidden **`risks` field**, written *before* the answer, makes the
+  model collect the warnings first; the answer must start with them.
+  This fixed the "Yes, you can" opening.
+- A **reassuring-language check** in code (regex for "yes, you can",
+  "it is safe", "no interaction"...) warns the user if such wording
+  appears anyway — the model's rules are not trusted on their own.
+
+**Iteration 3 — the small-model pendulum.** Adding more rules (leave out
+clinician-only details, mention healthcare professionals) made the
+4B model move everything into `risks` and cut the answer short. The
+prompt was reverted to the version that gave complete answers. Lesson:
+a small model follows examples more than rules, and each extra rule can
+break another behaviour.
+
+**Iteration 4 — trust the text, not the model's claims.**
+- **Citations are read from the answer text** (`Source 3`,
+  `Sources 1-3`, `Sources 1, 2 and 4`), not from the model's own
+  `cited_sources` list. DeepSeek listed a source it never mentioned in
+  the answer; the user saw a ✓ they could not find. A log line now shows
+  when the two disagree.
+- **Citation check:** if the answer cites no source, the user is warned
+  that its claims cannot be traced.
+- **Defensive parsing:** invalid JSON, a JSON list instead of an object,
+  `null` fields or source numbers as strings are all handled instead of
+  crashing.
+
+### Results
+
+| Question | Qwen3 4B (Ollama) | DeepSeek Flash (API) |
+|---|---|---|
+| acetaminophen overdose | Complete answer using all 4 sources, including a skin-reaction warning not specific to overdose | Leads with the most urgent step (Poison Control); skipped the source that mixes the liver and skin warnings, so the 4,000 mg liver limit was lost |
+| ibuprofen with warfarin | Safe answer ("not without medical supervision"), but generalised from other NSAID labels, wrote no citations in the text, and contradicted itself about whether ibuprofen is named | Used the direct evidence — the warfarin label's "7.3 Drugs that Increase Bleeding Risk", which names ibuprofen — with in-text citations; no reassuring language |
+
+Both models passed the faithfulness check on both questions, which says
+as much about the check as about the answers (see limitations).
+
+### How it works
+
+```
+question
+  → Phase 6 hybrid retrieval (local: embeddings + Postgres)
+  → build_context: number the chunks as [Source N: drug — section],
+    within a word budget (MAX_CONTEXT_WORDS)
+  → call_llm(system prompt, sources + question)  ← Ollama or DeepSeek
+  → parse JSON defensively
+       risks (hidden) · answer · sufficient_context
+       cited sources = "Source N" found in the answer text
+  → warnings shown to the user:
+       sources may be insufficient · no citations · reassuring language
+  → faithfulness check: a second call asks whether every claim
+    is supported by the sources
+```
+
+### Configuration
+
+Set in `.env` (see `.env.example`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LLM_PROVIDER` | `ollama` | `ollama` or `deepseek` |
+| `OLLAMA_MODEL` | `qwen3:4b-instruct` | Any model pulled with `ollama pull` |
+| `DEEPSEEK_API_KEY` | *(empty)* | Your key from platform.deepseek.com — never commit it |
+| `DEEPSEEK_MODEL` | `deepseek-flash` | Model name from DeepSeek's pricing page |
+| `LLM_TIMEOUT` | `300` | Seconds; the first Ollama call is slow while the model loads |
+
+`qwen3:4b-instruct` is used rather than `qwen3:4b` because the instruct
+version has no thinking mode, which keeps the JSON clean. For the same
+reason DeepSeek's thinking mode is turned off in the request.
+
+### Run
+
+From the project root:
+
+```bash
+# local model (start Ollama first)
+ollama pull qwen3:4b-instruct
+python src/ask.py "can I take ibuprofen while on warfarin?"
+```
+
+To try DeepSeek for one terminal session without editing `.env`
+(PowerShell):
+
+```powershell
+$env:LLM_PROVIDER="deepseek"
+python src\ask.py "can I take ibuprofen while on warfarin?"
+Remove-Item Env:LLM_PROVIDER
+```
+
+Prints the detected drugs, the answer, any warnings, the sources
+(`[✓]` = cited in the answer text) and the faithfulness result.
+
+### Known limitations
+
+- **The prompt never asks for in-text citations.** It asks for a
+  `cited_sources` list, and its example answer has no citations. DeepSeek
+  writes them anyway; Qwen follows the prompt literally and writes none,
+  so its answers trigger the citation warning. Fixing the rule and the
+  example is planned for the evaluation phase, where the change can be
+  measured.
+- **The faithfulness judge is the same model** that wrote the answer.
+  Qwen's judge passed an answer with no citations and an internal
+  contradiction. A stronger or different judge model would be more
+  reliable.
+- **Clinician-only details reach the user** (e.g. how to dilute the
+  acetylcysteine antidote). Both models do this, so it is a prompt and
+  data problem, not a model-size problem.
+- **One chunk can mix unrelated warnings** (liver damage and skin
+  reactions in one "Warnings" chunk), so a model must keep or drop them
+  together.
+- **`temperature 0` is not fully repeatable.** Wording changes slightly
+  between runs on both providers; the meaning did not change in testing.
+- **Retrieval limits the answer.** Asked *"what are the uses of
+  acetaminophen?"*, both the "Uses" and "Purpose" sections exist in the
+  label but were not retrieved, so the model correctly said the sources
+  did not answer the question. The cause is that chunks are embedded
+  without their drug name and section title — the next step
+  (contextual embeddings).
+- **Privacy and cost with an API provider.** The sources and the
+  question leave the machine; usage is billed per token. With Ollama,
+  nothing leaves the machine and there is no cost.
