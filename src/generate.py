@@ -2,6 +2,7 @@ import json
 import logging
 import re
 import requests
+from drug_names import format_drug_name
 
 from config import (
     LLM_PROVIDER,
@@ -153,7 +154,8 @@ def build_context(results: list[SearchResult]) -> tuple[str, list[SearchResult]]
 
     lines = []
     for i, r in enumerate(included, 1):
-        lines.append(f"[Source {i}: {r.drug_name} — {r.section_title}]")
+        name = format_drug_name(r.drug_name, r.generic_name)
+        lines.append(f"[Source {i}: {name} — {r.section_title}]")
         lines.append(r.chunk_text)
         lines.append("")
     return "\n".join(lines), included

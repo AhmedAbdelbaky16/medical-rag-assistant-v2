@@ -6,6 +6,8 @@ from fastembed import TextEmbedding
 from config import EMBEDDING_MODEL_NAME, EMBEDDING_DIM, EMBEDDING_BATCH_SIZE, MODEL_CACHE_DIR
 from db import get_connection
 
+from drug_names import format_drug_name
+
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 log = logging.getLogger(__name__)
 
@@ -16,14 +18,12 @@ def build_embedding_text(drug_name: str, generic_name: str | None,
     Text that is embedded for a chunk: a header naming the drug and section,
     then the chunk itself. The header gives short chunks the context a reader
     sees on the label (e.g. a "Uses" list that never says "uses" or the drug
-    name). Only the embedding uses this text; chunk_text in the database and
-    in prompts is unchanged.
+    name). Only the embedding uses this text; chunk_text in the database is
+    unchanged. The drug name is formatted by format_drug_name, the same
+    function that names the sources in the LLM prompt.
     """
-    if generic_name and generic_name.strip().lower() != drug_name.strip().lower():
-        names = f"{generic_name.strip()} ({drug_name.strip()})"
-    else:
-        names = drug_name.strip()
-    return f"{names} — {section_title.strip()}\n{chunk_text}"
+    name = format_drug_name(drug_name, generic_name)
+    return f"{name} — {section_title.strip()}\n{chunk_text}"
 
 
 def fetch_chunks_needing_embeddings(conn) -> list[tuple]:

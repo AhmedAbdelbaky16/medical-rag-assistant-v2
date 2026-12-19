@@ -10,6 +10,8 @@ from embed_and_load import vector_to_pg_literal
 from generate import check_faithfulness, generate_answer, model_name, find_reassuring_language
 from retrieval import detect_drugs, hybrid_search
 
+from drug_names import format_drug_name
+
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
 
@@ -72,7 +74,8 @@ def ask(question: str, top_k: int = 5, run_faithfulness_check: bool = True) -> N
     print("Sources:")
     for i, r in enumerate(response["sources"], 1):
         mark = "✓" if i in response["cited_sources"] else " "
-        print(f"  [{mark}] Source {i}: ({r.source}) {r.drug_name} — {r.section_title}"
+        name = format_drug_name(r.drug_name, r.generic_name)
+        print(f"  [{mark}] Source {i}: ({r.source}) {name} — {r.section_title}"
               f"  (distance {r.distance:.4f})")
 
     if run_faithfulness_check and not response["parse_error"] and response["sources"]:

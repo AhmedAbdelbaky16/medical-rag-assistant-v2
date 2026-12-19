@@ -25,7 +25,8 @@ class SearchResult:
     chunk_text: str
     distance: float               
     source: str = "general"       
-    score: float | None = None    
+    score: float | None = None 
+    generic_name: str | None = None   
 
     def __post_init__(self):
         if self.score is None:
@@ -110,8 +111,8 @@ def vector_search(
                     FROM chunks
                     WHERE drug_id = ANY(%s)
                 )
-                SELECT d.drug_id, d.drug_name, s.section_title, c.chunk_text,
-                       c.embedding <=> %s::vector AS distance
+                SELECT d.drug_id, d.drug_name, d.generic_name, s.section_title,
+                       c.chunk_text, c.embedding <=> %s::vector AS distance
                 FROM candidates c
                 JOIN sections s ON s.section_id = c.section_id
                 JOIN drugs d    ON d.drug_id    = c.drug_id
@@ -124,8 +125,8 @@ def vector_search(
         else:
             cur.execute(
                 """
-                SELECT d.drug_id, d.drug_name, s.section_title, c.chunk_text,
-                       c.embedding <=> %s::vector AS distance
+                SELECT d.drug_id, d.drug_name, d.generic_name, s.section_title,
+                       c.chunk_text, c.embedding <=> %s::vector AS distance
                 FROM chunks c
                 JOIN sections s ON s.section_id = c.section_id
                 JOIN drugs d    ON d.drug_id    = c.drug_id
@@ -135,7 +136,18 @@ def vector_search(
                 """,
                 (query_vector_literal, patterns, limit),
             )
-        return [SearchResult(*row) for row in cur.fetchall()]
+        return [
+            SearchResult(
+                drug_id=drug_id,
+                drug_name=drug_name,
+                generic_name=generic_name,
+                section_title=section_title,
+                chunk_text=chunk_text,
+                distance=distance,
+            )
+            for drug_id, drug_name, generic_name, section_title, chunk_text, distance
+            in cur.fetchall()
+        ]
 
 
 def _mentions(text: str, terms: set[str]) -> bool:
