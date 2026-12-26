@@ -1,21 +1,77 @@
+# Phase 2 — PostgreSQL + pgvector.
+# Phase 10 — api and frontend added: the whole stack starts with
+#     docker compose up -d --build
+# Ollama stays on the host machine; the api reaches it through
+# host.docker.internal ("the machine running Docker").
+#
+# Values like ${POSTGRES_PASSWORD} are read from the .env file next to this
+# file. Inside the Docker network, containers reach each other by service
+# name (db, api), not localhost.
+
 services:
-  db: 
-    image: pgvector/pgvector:pg16 
-    container_name: medical-rag-db-v2 
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: medical-rag-db-v2
     restart: unless-stopped
     environment:
       POSTGRES_USER: raguser
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: medical_rag_v2
     ports:
-      - "5433:5432"
+      - "5433:5432"                  # for scripts run from the venv (ask.py, embed_and_load.py)
     volumes:
-      - medical_rag_pgdata_v2:/var/lib/postgresql/data
+      - medical_rag_pgdata_v2:/var/lib/postgresql/data   # keep this name: it holds the data
     healthcheck:
-
       test: [ "CMD-SHELL", "pg_isready -U raguser -d medical_rag_v2" ]
       interval: 5s
       timeout: 5s
       retries: 10
+
+  api:
+    build: .
+    container_name: medical-rag-api-v2
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy   # wait until Postgres accepts connections
+    environment:
+      POSTGRES_HOST: db              # the db service, on its internal port
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: medical_rag_v2
+      POSTGRES_USER: raguser
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:4b-instruct}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
+      LLM_TIMEOUT: ${LLM_TIMEOUT:-300}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # needed on Linux servers; harmless on Docker Desktop
+    volumes:
+      - ./models:/app/models         # reuse the downloaded embedding model
+    ports:
+      - "127.0.0.1:8000:8000"        # /docs from this machine only
+    healthcheck:
+      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s              # time to load the embedding model
+
+  frontend:
+    build: .
+    container_name: medical-rag-frontend-v2
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy   # open the page only once the API is ready
+    environment:
+      API_BASE_URL: http://api:8000  # the api service, by name
+    ports:
+      - "127.0.0.1:8501:8501"
+    command: [ "streamlit", "run", "frontend.py",
+               "--server.address=0.0.0.0", "--server.port=8501", "--server.headless=true" ]
+
 volumes:
   medical_rag_pgdata_v2:

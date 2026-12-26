@@ -1,0 +1,32 @@
+# Files Docker never needs to see while building the image. The Dockerfile
+# copies only requirements.txt and src/, but everything not listed here is
+# still sent to Docker as "build context" — a lean context builds faster
+# and keeps secrets and local state out of the image.
+
+# Version control and editors
+.git/
+.gitignore
+.vscode/
+.idea/
+
+# Virtual environments (venv_med is several GB)
+venv_med/
+venv/
+env/
+
+# Secrets: passed to containers by docker-compose.yml, never baked in
+.env
+.env.*
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Data, model cache and local runs: mounted or not needed at runtime
+data/
+models/
+eval_runs/
+notebooks/
+
+# Docs
+*.md
