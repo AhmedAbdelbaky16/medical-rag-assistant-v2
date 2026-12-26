@@ -869,3 +869,101 @@ shows a readable error.
   appear after the cache expires or Streamlit restarts.
 - **While an answer is generated, that tab waits**; with a local model
   this can take a minute or more.
+
+## Phase 10 — Docker
+
+### Why
+
+Running the project took four things: the database container, a terminal
+for the API, a terminal for the frontend, and Ollama. Now one command
+starts the database, the API and the frontend, with the same setup on any
+machine that has Docker — the step needed before deploying to a server.
+
+```bash
+docker compose up -d --build
+```
+
+Ollama stays on the host machine: running it in Docker would add GPU and
+model management this project does not need. The API container reaches it
+at `host.docker.internal`, Docker's name for the machine running Docker.
+
+### Architecture
+
+```
+[ Docker network ]
+  db (5432 inside, 5433 on the host)  ⇄  api (8000)  ⇄  frontend (8501)
+                                           │
+                                           ▼
+                                [ host ] Ollama (11434)
+```
+
+Inside the Docker network each container has its own `localhost`, so
+containers reach each other by **service name**: the API connects to
+`db:5432` and the frontend to `api:8000`. Every address is an environment
+variable, so the same code runs inside Docker and from the venv without
+changes:
+
+| Setting | From the venv | Inside Docker |
+|---|---|---|
+| `POSTGRES_HOST` / `POSTGRES_PORT` | `localhost` / `5433` | `db` / `5432` |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | `http://host.docker.internal:11434` |
+| `API_BASE_URL` (frontend) | `http://localhost:8000` | `http://api:8000` |
+
+### Files
+
+- **`.dockerignore`** — keeps the venv (several GB), `.env`, the model
+  cache and local data out of the build context. Secrets are never copied
+  into an image; Compose passes them to containers at run time.
+- **`Dockerfile`** — one image for the API and the frontend: Python 3.12
+  slim, dependencies installed before the code is copied (so code changes
+  rebuild in seconds, not minutes), started with uvicorn by default.
+- **`docker-compose.yml`** — three services:
+  - **db** — unchanged from Phase 2. Its named volume holds the 35,800
+    embedded chunks, so its name must not change.
+  - **api** — waits for the database healthcheck; gets its settings from
+    `.env`; mounts `./models` so the embedding model is not downloaded
+    again; has its own healthcheck on `/health`, with 60 seconds to load
+    the model.
+  - **frontend** — the same image started with Streamlit; waits until the
+    API is healthy, so the page never opens before the backend is ready.
+
+The API and frontend are published on `127.0.0.1` only, so they are not
+reachable from other machines on the network.
+
+### Run
+
+From the project root, with Docker Desktop and Ollama running and `.env`
+filled in:
+
+```bash
+docker compose up -d --build   # build images and start everything
+docker compose ps              # status and health
+docker compose logs api        # logs of one service
+docker compose down            # stop and remove containers (data volume kept)
+```
+
+Then open http://localhost:8501 (frontend) or http://localhost:8000/docs
+(API). Switch to DeepSeek by setting `LLM_PROVIDER=deepseek` in `.env` and
+running `docker compose up -d` again.
+
+### Testing
+
+The first build took about 2.5 minutes (installing dependencies). The
+existing database container and its volume were reused untouched — the
+data from earlier phases was kept. The API became healthy within seconds,
+loading the embedding model from the mounted `models/` folder, and the
+frontend started after it.
+
+### Known limitations
+
+- **Two images from one Dockerfile.** The frontend image contains
+  libraries only the API needs (fastembed, pg8000), so it is larger than
+  necessary. Separate Dockerfiles would make it smaller.
+- **The database port is open on all interfaces** (`0.0.0.0:5433`), unlike
+  the API and frontend. It should be limited to `127.0.0.1` or removed on
+  a server.
+- **Ollama on Windows may listen on 127.0.0.1 only.** If the API container
+  cannot reach it, set the Windows environment variable
+  `OLLAMA_HOST=0.0.0.0` and restart Ollama.
+- **The containers run as root.** A non-root user in the Dockerfile is
+  safer for deployment.
