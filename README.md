@@ -26,8 +26,8 @@ cd medical-rag-assistant
 - [x] Phase 5  — Embeddings
 - [x] Phase 6  — Hybrid retrieval
 - [x] Phase 7  — Generation
-- [ ] Phase 8  — Backend API
-- [ ] Phase 9  — Frontend
+- [x] Phase 8  — Backend API
+- [x] Phase 9  — Frontend
 - [ ] Phase 10 — Docker Compose (full stack)
 - [ ] Phase 11 — Evaluation
 
@@ -772,3 +772,100 @@ were stopped with `docker stop` and set to `--restart=no`.
 - **No CORS settings.** A Streamlit frontend calls the API from the server
   and does not need them; a JavaScript page calling it from the browser
   would.
+
+## Phase 9 — Frontend (Streamlit)
+
+### Why Streamlit
+
+The API returns JSON; a user needs a page with a question box, buttons and
+readable answers. Streamlit builds that page in Python only — no HTML, CSS
+or JavaScript to write.
+
+### How it fits together
+
+```
+Browser  ⇄  Streamlit (port 8501)  ⇄  API (port 8000)  ⇄  Postgres + LLM
+```
+
+The browser talks only to Streamlit. Streamlit's Python code, running on
+the server, calls the API over HTTP (`GET /health`, `GET /drugs`,
+`POST /ask`) like any other client. `src/frontend.py` imports nothing from
+the pipeline or `config.py`, so it needs no database password or API key —
+only the API's address (`API_BASE_URL`).
+
+How Streamlit works, in short:
+- The browser loads Streamlit's prebuilt JavaScript app once, then keeps a
+  WebSocket open to the Streamlit server.
+- The Python script runs **on the server, top to bottom, on every user
+  action**. Each `st.` call sends a description of an element to the
+  browser, which draws it.
+- Because the script reruns, the conversation is kept in
+  `st.session_state` (per browser tab), and the drug list and backend
+  status are cached with `st.cache_data`, so the API is not called on
+  every click.
+
+### Features
+
+- **Example questions** on the welcome screen, chosen from tested
+  questions, so a first-time visitor sees a working answer in one click.
+- **Drug picker** (from `/drugs`): a searchable list of every drug, with
+  quick-question buttons (Uses, Side effects, Dosage, Warnings,
+  Pregnancy). Questions are written with the drug's generic name, so the
+  backend's drug detection always recognises it — this replaces a synonym
+  list for misspellings and non-US names.
+- **Warnings in plain language**, colour-coded: reassuring wording and
+  unreadable responses in red, possibly incomplete sources in yellow,
+  missing citations in blue.
+- **Faithfulness result**: a short success message, or the judge's reason
+  when the check fails.
+- **Sources** in a collapsible section: cited / not cited, whether each
+  comes from the asked-about drug or another drug that mentions it, the
+  distance, and the label text exactly as stored.
+- **Settings**: number of sources (1–10, the API's limits) and an option
+  to skip the faithfulness check for faster answers.
+- **Backend status** (from `/health`) with the provider and model in use,
+  and the model named under every answer.
+- **Clear errors** for each API status code (422, 502, 503), an
+  unreachable API and timeouts.
+
+### Configuration
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `API_BASE_URL` | `http://localhost:8000` | Where the API runs; change it when the API runs on another host or container |
+
+The request timeout is 600 seconds: an answer is two model calls, and on a
+local model each can take minutes.
+
+### Run
+
+Two terminals, from the project root, with the database container and
+Ollama running:
+
+```bash
+uvicorn api:app --app-dir src --reload
+streamlit run src/frontend.py
+```
+
+Streamlit opens http://localhost:8501.
+
+### Testing
+
+Tested with Streamlit's `AppTest` against mocked API responses: the page
+loads, an example question is sent to `/ask` and its answer, warning and
+faithfulness result are shown, a drug-picker quick question sends
+"What are the side effects of Acetaminophen?", and a 503 from the API
+shows a readable error.
+
+### Known limitations
+
+- **The conversation is lost on refresh**, and each browser tab has its
+  own; nothing is stored on the server.
+- **Each question is answered on its own.** Follow-ups such as "is it safe
+  during pregnancy?" do not know which drug was discussed before.
+- **English only.** Warning texts live in one dictionary
+  (`WARNING_MESSAGES`), so a translated version would change only that.
+- **The drug list is cached for 10 minutes**, so newly loaded labels
+  appear after the cache expires or Streamlit restarts.
+- **While an answer is generated, that tab waits**; with a local model
+  this can take a minute or more.
