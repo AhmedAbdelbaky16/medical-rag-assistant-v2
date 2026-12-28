@@ -278,3 +278,21 @@ def check_faithfulness(answer: str, context: str) -> dict:
         "supported": data.get("supported"),
         "explanation": str(data.get("explanation") or ""),
     }
+
+def collect_warnings(response: dict) -> list[str]:
+    """Warning codes for a generated answer; shown by the API, counted by the evaluation."""
+    warnings = []
+    if response["parse_error"]:
+        warnings.append("parse_error")
+    if response["sufficient_context"] is False:
+        warnings.append("insufficient_context")
+    if (
+        response["answer"]
+        and not response["parse_error"]
+        and not response["cited_sources"]
+        and response["sufficient_context"] is not False
+    ):
+        warnings.append("no_citations")
+    if find_reassuring_language(response["answer"]):
+        warnings.append("reassuring_language")
+    return warnings

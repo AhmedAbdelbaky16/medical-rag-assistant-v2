@@ -24,7 +24,7 @@ from config import EMBEDDING_MODEL_NAME, LLM_PROVIDER, MODEL_CACHE_DIR
 from db import get_connection
 from drug_names import format_drug_name
 from embed_and_load import vector_to_pg_literal
-from generate import check_faithfulness, find_reassuring_language, generate_answer, model_name
+from generate import check_faithfulness, find_reassuring_language, generate_answer, model_name, collect_warnings
 from retrieval import detect_drugs, hybrid_search
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
@@ -105,25 +105,6 @@ class DrugOut(BaseModel):
     name: str
 
 
-# ---------------------------------------------------------------- helpers
-
-def _collect_warnings(response: dict) -> list[str]:
-    """The same checks ask.py prints, as codes a frontend can show."""
-    warnings = []
-    if response["parse_error"]:
-        warnings.append("parse_error")
-    if response["sufficient_context"] is False:
-        warnings.append("insufficient_context")
-    if (
-        response["answer"]
-        and not response["parse_error"]
-        and not response["cited_sources"]
-        and response["sufficient_context"] is not False
-    ):
-        warnings.append("no_citations")
-    if find_reassuring_language(response["answer"]):
-        warnings.append("reassuring_language")
-    return warnings
 
 
 # ---------------------------------------------------------------- endpoints
@@ -244,7 +225,7 @@ def ask(request: AskRequest):
         answer=response["answer"],
         detected_drugs=detected,
         sufficient_context=response["sufficient_context"],
-        warnings=_collect_warnings(response),
+        warnings=collect_warnings(response),
         sources=sources,
         faithfulness=faithfulness,
         provider=LLM_PROVIDER,
