@@ -10,6 +10,14 @@ CROSS_MENTION_BONUS = 0.05
 QUALITY_MARGIN = 0.06  
 EXCLUDED_SECTION_PATTERNS = ["%principal display panel%", "%package label%"]
 
+# Chunks whose whole text is a placeholder with no information ("N/A",
+# "Rx only", "."). With contextual embeddings their embedding is almost
+# only the drug/section header, so they ranked above real content.
+PLACEHOLDER_CHUNK_PATTERN = (
+    r"^\s*(n/?a|na = not available\.?|refer below subsections\.?"
+    r"|drug facts|rx only|package label|[^a-z0-9]*)\s*$"
+)
+
 @dataclass
 class DrugMatch:
     drug_id: int
@@ -98,7 +106,8 @@ def vector_search(
     """
     Nearest chunks by cosine distance. With drug_ids, filters to those drugs
     FIRST (MATERIALIZED), then ranks exactly within them; without, searches all.
-    Packaging sections (box text: NDC codes, pack sizes) are skipped by default.
+    Packaging sections (box text: NDC codes, pack sizes) are skipped by default,
+    and placeholder chunks with no information always are.
     """
     patterns = EXCLUDED_SECTION_PATTERNS if exclude_packaging else []
 
@@ -117,10 +126,11 @@ def vector_search(
                 JOIN sections s ON s.section_id = c.section_id
                 JOIN drugs d    ON d.drug_id    = c.drug_id
                 WHERE NOT (s.section_title ILIKE ANY(%s::text[]))
+                  AND c.chunk_text !~* %s
                 ORDER BY distance
                 LIMIT %s;
                 """,
-                (drug_ids, query_vector_literal, patterns, limit),
+                (drug_ids, query_vector_literal, patterns, PLACEHOLDER_CHUNK_PATTERN, limit),
             )
         else:
             cur.execute(
@@ -131,10 +141,11 @@ def vector_search(
                 JOIN sections s ON s.section_id = c.section_id
                 JOIN drugs d    ON d.drug_id    = c.drug_id
                 WHERE NOT (s.section_title ILIKE ANY(%s::text[]))
+                  AND c.chunk_text !~* %s
                 ORDER BY distance
                 LIMIT %s;
                 """,
-                (query_vector_literal, patterns, limit),
+                (query_vector_literal, patterns, PLACEHOLDER_CHUNK_PATTERN, limit),
             )
         return [
             SearchResult(
@@ -148,7 +159,6 @@ def vector_search(
             for drug_id, drug_name, generic_name, section_title, chunk_text, distance
             in cur.fetchall()
         ]
-
 
 def _mentions(text: str, terms: set[str]) -> bool:
     """True if the text contains any of the terms as a whole word."""
