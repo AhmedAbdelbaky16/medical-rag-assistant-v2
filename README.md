@@ -28,7 +28,7 @@ cd medical-rag-assistant
 - [x] Phase 7  — Generation
 - [x] Phase 8  — Backend API
 - [x] Phase 9  — Frontend
-- [ ] Phase 10 — Docker Compose (full stack)
+- [x] Phase 10 — Docker Compose (full stack)
 - [ ] Phase 11 — Evaluation
 
 
