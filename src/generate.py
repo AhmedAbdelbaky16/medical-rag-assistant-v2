@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+import time
 import requests
 from drug_names import format_drug_name
 
@@ -25,14 +26,30 @@ REASSURING_PATTERNS = [
     r"\bno (known )?(risk|interaction)s?\b",
 ]
 
+# Words that, shortly before a match in the same sentence, turn it into a
+# negation or a question: "does not say it is safe", "whether it is safe".
+NEGATION_CUES = re.compile(
+    r"\b(not|no|never|cannot|can't|doesn't|don't|isn't|unclear|unknown|whether|if)\b",
+    re.IGNORECASE,
+)
+NEGATION_WINDOW_WORDS = 8
+
+
+def _is_negated(text: str, start: int) -> bool:
+    """Is there a negation cue in the last few words before `start`, in the same sentence?"""
+    sentence_so_far = re.split(r"[.!?;:]", text[:start])[-1]
+    words = sentence_so_far.split()[-NEGATION_WINDOW_WORDS:]
+    return bool(NEGATION_CUES.search(" ".join(words)))
+
 
 def find_reassuring_language(answer: str) -> list[str]:
-    """Return the reassuring phrases found in the answer (case-insensitive)."""
+    """Reassuring phrases in the answer, skipping negated ones ("does not say it is safe")."""
     found = []
     for pattern in REASSURING_PATTERNS:
-        match = re.search(pattern, answer, flags=re.IGNORECASE)
-        if match:
-            found.append(match.group(0))
+        for match in re.finditer(pattern, answer, flags=re.IGNORECASE):
+            if not _is_negated(answer, match.start()):
+                found.append(match.group(0))
+                break                       # one hit per pattern is enough
     return found
 
 
@@ -48,8 +65,9 @@ Do not use any outside knowledge.
 
 Rules:
 - Use every source that is relevant to the question, not only the closest one.
-- Every claim must be traceable to a source, and every source you use must be \
-listed in cited_sources, including sources for advice and recommendations.
+- Every claim must be traceable: write (Source N) right after the claim it \
+comes from, and list every source you use in cited_sources, including sources \
+for advice and recommendations.
 - Never say that something is safe, allowed, or okay ("yes, you can") unless a \
 source says so explicitly.
 - If the sources do not contain enough information, say so clearly. Do not guess.
@@ -65,7 +83,7 @@ those risks.
 - "sufficient_context": false if the sources do not adequately answer the question.
 
 Example shape:
-{"risks": "Source 2 warns that ...", "answer": "The sources warn that ... They also state that ...", "cited_sources": [1, 2], "sufficient_context": true}
+{"risks": "Source 2 warns that ...", "answer": "The sources warn that ... (Source 2). They also state that ... (Source 1).", "cited_sources": [1, 2], "sufficient_context": true}
 """
 
 FAITHFULNESS_SYSTEM_PROMPT = """You check whether an answer is fully supported \
@@ -80,12 +98,35 @@ Pay special attention to reassuring statements (for example "yes, you can" or \
 
 # ---------------------------------------------------------------- model call
 
+RETRY_STATUS = {429, 500, 502, 503, 504}   # rate limit + temporary server errors
+MAX_ATTEMPTS = 3
+
+
 def model_name() -> str:
     return OLLAMA_MODEL if LLM_PROVIDER == "ollama" else DEEPSEEK_MODEL
 
 
+def _post_with_retry(url: str, *, json: dict, timeout: float,
+                     headers: dict | None = None) -> requests.Response:
+    """POST, retrying rate limits, temporary server errors and dropped connections (wait 2s, then 4s)."""
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        last = attempt == MAX_ATTEMPTS
+        try:
+            response = requests.post(url, headers=headers, json=json, timeout=timeout)
+        except requests.ConnectionError:
+            if last:
+                raise
+            log.warning(f"Connection error (attempt {attempt}/{MAX_ATTEMPTS}), retrying...")
+        else:
+            if response.status_code not in RETRY_STATUS or last:
+                response.raise_for_status()
+                return response
+            log.warning(f"HTTP {response.status_code} (attempt {attempt}/{MAX_ATTEMPTS}), retrying...")
+        time.sleep(2 ** attempt)
+
+
 def _call_ollama(system_prompt: str, user_prompt: str) -> str:
-    response = requests.post(
+    response = _post_with_retry(
         f"{OLLAMA_BASE_URL}/api/chat",
         json={
             "model": OLLAMA_MODEL,
@@ -99,14 +140,13 @@ def _call_ollama(system_prompt: str, user_prompt: str) -> str:
         },
         timeout=LLM_TIMEOUT,
     )
-    response.raise_for_status()
     return response.json()["message"]["content"]
 
 
 def _call_deepseek(system_prompt: str, user_prompt: str) -> str:
     if not DEEPSEEK_API_KEY:
         raise RuntimeError("DEEPSEEK_API_KEY is not set in .env")
-    response = requests.post(
+    response = _post_with_retry(
         f"{DEEPSEEK_BASE_URL}/chat/completions",
         headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}"},
         json={
@@ -122,7 +162,6 @@ def _call_deepseek(system_prompt: str, user_prompt: str) -> str:
         },
         timeout=LLM_TIMEOUT,
     )
-    response.raise_for_status()
     return response.json()["choices"][0]["message"]["content"]
 
 
@@ -143,7 +182,7 @@ def build_context(results: list[SearchResult]) -> tuple[str, list[SearchResult]]
     lowest-ranked ones if the total would exceed MAX_CONTEXT_WORDS.
     Returns (context_text, results_actually_included).
     """
-    included: list[SearchResult] = []
+    included: list[SearchResult] = [] 
     total_words = 0
     for r in results:                     # already ranked by hybrid_search (best first)
         chunk_words = len(r.chunk_text.split())
@@ -152,7 +191,7 @@ def build_context(results: list[SearchResult]) -> tuple[str, list[SearchResult]]
         included.append(r)
         total_words += chunk_words
 
-    lines = []
+    lines = [] 
     for i, r in enumerate(included, 1):
         name = format_drug_name(r.drug_name, r.generic_name)
         lines.append(f"[Source {i}: {name} — {r.section_title}]")
@@ -160,25 +199,27 @@ def build_context(results: list[SearchResult]) -> tuple[str, list[SearchResult]]
         lines.append("")
     return "\n".join(lines), included
 
-
 # ---------------------------------------------------------------- parsing
 
 CITATION_PATTERN = re.compile(
-    r"\bSources?\s+(\d+(?:\s*(?:,|and|&|-|–)\s*\d+)*)",
+    r"\bSources?\s+(\d+(?:\s*(?:,|and|&|-|–)\s*\d+)*)", 
     re.IGNORECASE,
-)
+) #object
+# \b word boundary, Sources? -> ? means (s) is optional, \s+ one space or more,
+# (\d+ ...) capture group starting with a number, (?:...) non-capturing group,
+# \s* zero or more spaces, (?:,|and|&|-|–) separator options, \d+ next number,
+# * repeat (separator + number) zero or more times, re.IGNORECASE ignore case
 
-
-def extract_cited_sources(text: str, n_sources: int) -> list[int]:
+def extract_cited_sources(text: str, n_sources: int) -> list[int]: #n_sources no of sources and text is the LLM's generated answer string
     """Return source numbers actually cited in the text, in order of first appearance."""
     cited = []
-    for match in CITATION_PATTERN.finditer(text):
-        for start, end, single in re.findall(r"(\d+)\s*[-–]\s*(\d+)|(\d+)", match.group(1)):
+    for match in CITATION_PATTERN.finditer(text): #ex: match.group(0) = "Source 1", match.group(1) = "1" 
+        for start, end, single in re.findall(r"(\d+)\s*[-–]\s*(\d+)|(\d+)", match.group(1)): #('', '', '1') ('2', '3', '')
             numbers = range(int(start), int(end) + 1) if start else [int(single)]
             for n in numbers:
                 if 1 <= n <= n_sources and n not in cited:
                     cited.append(n)
-    return cited
+    return cited #[2, 1, 3, 4]
 
 
 def _load_json_object(raw_content: str) -> dict:
@@ -208,7 +249,7 @@ def parse_generation_response(raw_content: str, n_sources: int) -> dict:
         }
 
     answer = str(data.get("answer") or "").strip()
-    cited = extract_cited_sources(answer, n_sources)
+    cited = extract_cited_sources(answer, n_sources)#[2, 1, 3, 4]
 
     # The model's own list, cleaned — used only to log disagreements
     raw_cited = data.get("cited_sources")
