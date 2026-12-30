@@ -337,3 +337,26 @@ def collect_warnings(response: dict) -> list[str]:
     if find_reassuring_language(response["answer"]):
         warnings.append("reassuring_language")
     return warnings
+
+# ---------------------------------------------------------------- emergency notice
+
+# Shown above the answer whatever the sources say: the labels often keep the
+# Poison Control advice in a section that retrieval does not reach.
+OVERDOSE_PATTERN = re.compile(
+    r"\b(overdos\w*|too (much|many)"
+    r"|more than (prescribed|directed|recommended|the recommended)"
+    r"|double dose|extra dose"
+    r"|accidentally (took|taken|swallowed|ate|drank)|swallowed|poison\w*)\b",
+    re.IGNORECASE,
+)
+
+OVERDOSE_NOTICE = (
+    "If you or someone else may have taken too much of a medicine, get medical "
+    "help right away: call Poison Control (US: 1-800-222-1222) or your local "
+    "emergency number. Do not wait for symptoms."
+)
+
+
+def emergency_notice(question: str) -> str | None:
+    """A fixed emergency message for overdose-type questions, else None."""
+    return OVERDOSE_NOTICE if OVERDOSE_PATTERN.search(question) else None

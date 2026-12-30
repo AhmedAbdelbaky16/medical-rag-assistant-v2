@@ -24,7 +24,7 @@ from config import EMBEDDING_MODEL_NAME, LLM_PROVIDER, MODEL_CACHE_DIR
 from db import get_connection
 from drug_names import format_drug_name
 from embed_and_load import vector_to_pg_literal
-from generate import check_faithfulness, find_reassuring_language, generate_answer, model_name, collect_warnings
+from generate import check_faithfulness, collect_warnings, emergency_notice, generate_answer, model_name
 from retrieval import detect_drugs, hybrid_search
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
@@ -88,6 +88,10 @@ class FaithfulnessOut(BaseModel):
 
 class AskResponse(BaseModel):
     question: str
+    emergency_notice: str | None = Field(
+        default=None,
+        description="Fixed emergency message for overdose-type questions; show it first.",
+    )
     answer: str
     detected_drugs: list[str]
     sufficient_context: bool | None
@@ -104,8 +108,10 @@ class DrugOut(BaseModel):
     drug_id: int
     name: str
 
-
-
+def _fail(status_code: int, message: str, notice: str | None):
+    """Raise an HTTP error; an emergency notice goes first so it is never lost."""
+    detail = f"{notice}\n\n{message}" if notice else message
+    raise HTTPException(status_code=status_code, detail=detail)
 
 # ---------------------------------------------------------------- endpoints
 
@@ -152,11 +158,13 @@ def list_drugs():
 
 @app.post("/ask", response_model=AskResponse)
 def ask(request: AskRequest):
+    question = request.question.strip()
+    notice = emergency_notice(question)      # from the question alone, before anything can fail
+
     embedder = _state.get("embedder")
     if embedder is None:
-        raise HTTPException(status_code=503, detail="Embedding model not loaded yet.")
+        _fail(503, "Embedding model not loaded yet.", notice)
 
-    question = request.question.strip()
     query_vector = list(embedder.query_embed([question]))[0]
     query_literal = vector_to_pg_literal(query_vector)
 
@@ -165,7 +173,7 @@ def ask(request: AskRequest):
     try:
         conn = get_connection()
     except Exception as e:
-        raise HTTPException(status_code=503, detail=f"Database unavailable: {e}")
+        _fail(503, f"Database unavailable: {e}", notice)
     try:
         drug_matches = detect_drugs(conn, question)
         results = hybrid_search(
@@ -179,6 +187,7 @@ def ask(request: AskRequest):
     if not results:
         return AskResponse(
             question=question,
+            emergency_notice=notice,
             answer="No relevant information was found for this question.",
             detected_drugs=detected,
             sufficient_context=False,
@@ -192,12 +201,9 @@ def ask(request: AskRequest):
     try:
         response = generate_answer(question, results)
     except requests.ConnectionError:
-        raise HTTPException(
-            status_code=503,
-            detail=f"Could not reach the generation service ({LLM_PROVIDER}).",
-        )
+        _fail(503, f"Could not reach the generation service ({LLM_PROVIDER}).", notice)
     except (requests.RequestException, RuntimeError, ValueError) as e:
-        raise HTTPException(status_code=502, detail=f"Generation failed: {e}")
+        _fail(502, f"Generation failed: {e}", notice)
 
     faithfulness = None
     if request.check_faithfulness and not response["parse_error"] and response["sources"]:
@@ -222,6 +228,7 @@ def ask(request: AskRequest):
 
     return AskResponse(
         question=question,
+        emergency_notice=notice,
         answer=response["answer"],
         detected_drugs=detected,
         sufficient_context=response["sufficient_context"],

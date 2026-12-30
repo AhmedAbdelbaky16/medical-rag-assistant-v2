@@ -7,7 +7,7 @@ from fastembed import TextEmbedding
 from config import EMBEDDING_MODEL_NAME, MODEL_CACHE_DIR, LLM_PROVIDER
 from db import get_connection
 from embed_and_load import vector_to_pg_literal
-from generate import check_faithfulness, generate_answer, model_name, find_reassuring_language
+from generate import check_faithfulness, emergency_notice, find_reassuring_language, generate_answer, model_name
 from retrieval import detect_drugs, hybrid_search
 
 from drug_names import format_drug_name
@@ -16,6 +16,9 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
 
 def ask(question: str, top_k: int = 5, run_faithfulness_check: bool = True) -> None:
+    notice = emergency_notice(question)
+    if notice:
+        print(f"\n🚨 {notice}\n")
     print(f"Loading {EMBEDDING_MODEL_NAME}...")
     embedder = TextEmbedding(model_name=EMBEDDING_MODEL_NAME, cache_dir=str(MODEL_CACHE_DIR))
     query_vector = list(embedder.query_embed([question]))[0]

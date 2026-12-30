@@ -101,7 +101,7 @@ def call_ask_api(question: str, top_k: int, check_faithfulness: bool) -> dict:
     if response.status_code == 422:
         raise ApiError(f"The question was not accepted: {_error_detail(response)}")
     if response.status_code in (502, 503):
-        raise ApiError(f"The service is temporarily unavailable: {_error_detail(response)}")
+        raise ApiError(f"{_error_detail(response)}\n\nThe service is temporarily unavailable. Please try again.")
     if response.status_code != 200:
         raise ApiError(f"Unexpected error ({response.status_code}): {_error_detail(response)}")
     return response.json()
@@ -189,6 +189,10 @@ def render_sidebar() -> tuple[int, bool]:
 
 
 def render_answer(result: dict) -> None:
+    notice = result.get("emergency_notice")
+    if notice:
+        st.error(notice, icon="🚨")
+
     st.markdown(result["answer"])
 
     for code in result.get("warnings", []):
