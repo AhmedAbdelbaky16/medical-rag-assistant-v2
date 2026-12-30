@@ -29,7 +29,7 @@ cd medical-rag-assistant
 - [x] Phase 8  — Backend API
 - [x] Phase 9  — Frontend
 - [x] Phase 10 — Docker Compose (full stack)
-- [ ] Phase 11 — Evaluation
+- [x] Phase 11 — Evaluation
 
 
 ## Phase 0/1 — Setup instructions (run these on your own machine)
@@ -967,3 +967,143 @@ frontend started after it.
   `OLLAMA_HOST=0.0.0.0` and restart Ollama.
 - **The containers run as root.** A non-root user in the Dockerfile is
   safer for deployment.
+
+  ## Phase 11 — Evaluation
+
+### Why
+
+Up to now, "the answers look good" meant trying a few questions by hand.
+That cannot show whether a change made things better or worse, or which
+part of the pipeline is responsible when an answer is wrong. This phase
+adds a fixed set of questions and scripts that score retrieval and
+generation separately, so every change is measured before it is kept.
+
+### The evaluation set
+
+`src/eval_set.py` holds **41 questions**: 39 about drugs in the database,
+across uses, dosage, contraindications, warnings, pregnancy, side effects,
+interactions, overdose and storage, plus robustness questions (misspelled
+"ibuprophen", the non-US name "paracetamol") and 2 out-of-scope questions
+("what is the capital of France?").
+
+Each question records the drug and label section that should answer it
+(checked against the real section titles in the database), and some also
+record words the answer must contain (for example "poison control" for the
+overdose question).
+
+### Scripts
+
+| Script | What it does |
+|---|---|
+| `src/evaluate_retrieval.py` | Runs every question through drug detection and hybrid search only (no model calls); reports recall@1/3/5, MRR and recall by category |
+| `src/evaluate_generation.py` | Runs the full pipeline (retrieval, answer, faithfulness check); reports answer-level metrics |
+| `src/show_eval_misses.py` | Prints retrieval misses with the detected drugs and the 5 results |
+| `src/show_generation_issues.py` | Prints answers with warnings, missing words, failed checks or a missed section |
+| `src/eval_metrics.py` | The metric functions shared by the scripts |
+
+```bash
+python src/evaluate_retrieval.py --label placeholder_filter
+python src/evaluate_generation.py --label deepseek_v4 --limit 3   # try 3 first
+python src/show_generation_issues.py eval_runs/generation_deepseek_v4.json
+```
+
+Each run is saved to `eval_runs/<kind>_<label>.json` (git-ignored). A
+label describes the state being measured, so earlier runs are never
+overwritten.
+
+### Metrics
+
+**Retrieval** (scored on the 39 in-scope questions):
+- **recall@k** — share of questions where a chunk from the right drug and
+  section is in the top k results.
+- **MRR** — the average of 1/rank of the first correct result (1.0 = always
+  first).
+
+**Generation**:
+- **faithfulness pass rate** — share of answers the judge model found fully
+  supported by the sources, over the answers it actually judged.
+- **keyword coverage** — share of answers containing every required word.
+- **cited any source** / **cited expected source** — the answer cites at
+  least one source / cites the correct label section.
+- **warning counts** — the same warning codes the API returns.
+- **out-of-scope declined** — off-topic questions answered with "the
+  sources do not cover this".
+
+### Results — retrieval
+
+| Run | Change | recall@1 | recall@3 | recall@5 | MRR |
+|---|---|---|---|---|---|
+| baseline | — | 0.615 | 0.795 | 0.821 | 0.699 |
+| baseline_v2 | 4 wrong expected sections in the eval set corrected (no system change) | 0.692 | 0.872 | 0.872 | 0.769 |
+| placeholder_filter | 47 placeholder chunks ("N/A", "Rx only", ".") excluded from search | **0.718** | **0.872** | **0.897** | **0.796** |
+
+Reading the misses showed that some failures were mistakes in the
+evaluation set itself, not in the system, so the set was corrected first
+and only real system changes are compared after that. The placeholder
+chunks ranked first because their contextual header ("Drug — Storage")
+matched the question while the text said nothing; excluding them improved
+4 questions with no regressions.
+
+### Results — generation (DeepSeek, `deepseek-flash`)
+
+| Run | Change | faithful | keywords | cited any | cited expected | no citations | reassuring | out of scope declined | seconds |
+|---|---|---|---|---|---|---|---|---|---|
+| v1b | — | 0.976 | 0.938 | 0.949 | 0.872 | 2 | 1 | 1.000 | 2.96 |
+| v2 | retry on temporary API errors; reassuring check ignores negated phrases ("does not say it is safe") | 1.000 | 0.938 | 0.949 | 0.872 | 2 | 0 | 1.000 | 2.83 |
+| v3 | prompt asks for "(Source N)" after each claim | 1.000 | 0.938 | **1.000** | **0.897** | **0** | 0 | 1.000 | 2.78 |
+| v4 | prompt leaves out irrelevant sources; declines off-topic questions in one sentence without citing | 0.976 | 0.938 | **1.000** | **0.897** | **0** | **0** | **1.000** | **2.51** |
+
+Final state (v4): no errors, every in-scope answer cites its sources,
+90% cite the correct label section, no answer contains reassuring
+wording, and both off-topic questions are declined.
+
+What the numbers do not show, found by reading the answers:
+- The one failed faithfulness check in v4 is the closing reminder to
+  consult a doctor, which the prompt requires; the rest of that answer is
+  cited correctly.
+- Of the 5 answers flagged "insufficient context", 3 are correct
+  declines (2 off-topic questions, and the only ibuprofen label is the
+  children's one, so no adult maximum dose exists in the data). The other
+  2 are retrieval misses, below.
+- Every remaining "expected section not cited" case is a retrieval miss
+  or an evaluation-set limit, not the model ignoring a source it was given.
+
+### Emergency notice
+
+The overdose question exposed the most dangerous gap: the label section
+with the Poison Control advice ("Keep out of reach of children") is not
+retrieved, so the answer could not mention it. Instead of relying on
+retrieval or the model, a fixed regex on the question
+(`emergency_notice` in `src/generate.py`) detects overdose-type wording
+("too much", "overdose", "accidentally swallowed"…) and returns a fixed
+message with the Poison Control number. It is computed before anything
+that can fail, so it is shown:
+- first, in red, above the answer in the UI and the CLI;
+- in the API response (`emergency_notice`), and at the start of the error
+  message when the model or database is unavailable (502/503).
+
+### Known limitations
+
+- **The judge is the same model that wrote the answer**, and it is not
+  deterministic: the same answer was judged differently in two runs. The
+  faithfulness rate is a useful guardrail, not proof that answers are
+  correct.
+- **41 questions and one run per change.** Each question is 2.4% of a
+  score, and answers vary between runs even at temperature 0, so small
+  differences (one question) are within noise.
+- **Remaining retrieval misses:** warfarin contraindications (section 4 is
+  not retrieved), the overdose question (the Poison Control section is not
+  retrieved — covered by the emergency notice), and "ibuprophen" with
+  warfarin (the misspelling is not detected, so the warfarin NSAID section
+  is missed).
+- **The evaluation set checks section titles.** The metformin storage
+  answer is correct but comes from the patient leaflet, whose title does
+  not contain "storage", so it counts as a miss.
+- **Tables in the labels were flattened into plain text** during parsing
+  (Phase 2), so dosing tables read as run-on sentences. No question in the
+  set tests a table.
+- **Only DeepSeek was re-evaluated** after the changes; the local Qwen
+  model was not.
+- **The emergency notice uses keywords**, so it can also appear for
+  questions that are not about an overdose ("does ibuprofen cause too much
+  bleeding?"). An extra warning was preferred to a missing one.
