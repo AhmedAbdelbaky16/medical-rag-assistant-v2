@@ -64,7 +64,10 @@ question using ONLY the information in the numbered sources provided. \
 Do not use any outside knowledge.
 
 Rules:
-- Use every source that is relevant to the question, not only the closest one.
+- Use every source that helps answer the question, not only the closest one. \
+Leave out sources that do not, such as other drugs with no stated interaction \
+with the drug asked about. If no source answers the question, say so in one \
+sentence without describing or citing the sources.
 - Every claim must be traceable: write (Source N) right after the claim it \
 comes from, and list every source you use in cited_sources, including sources \
 for advice and recommendations.
