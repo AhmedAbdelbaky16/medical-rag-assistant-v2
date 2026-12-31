@@ -30,6 +30,7 @@ cd medical-rag-assistant
 - [x] Phase 9  — Frontend
 - [x] Phase 10 — Docker Compose (full stack)
 - [x] Phase 11 — Evaluation
+- [x] Phase 12 — Deployment
 
 
 ## Phase 0/1 — Setup instructions (run these on your own machine)
@@ -1107,3 +1108,133 @@ that can fail, so it is shown:
 - **The emergency notice uses keywords**, so it can also appear for
   questions that are not about an overdose ("does ibuprofen cause too much
   bleeding?"). An extra warning was preferred to a missing one.
+
+  ## Phase 12 — Deployment
+
+### Where it runs
+
+The demo is live at **https://medical.gemmaworx.com**, and embedded in
+the project's case study on [gemmaworx.com](https://gemmaworx.com).
+
+It runs on a small DigitalOcean droplet (1 vCPU, 2 GB RAM, 4 GB swap,
+Ubuntu 24.04, Frankfurt) shared with the portfolio site and other
+services. The server was already set up for the first version of this
+project: a non-root user, UFW firewall, fail2ban, and **Caddy** as the
+only public entry point, with automatic HTTPS. This phase replaced
+version 1 with version 2 on the same server.
+
+### Architecture
+
+```
+            Internet (HTTPS)
+                   │
+               ┌───▼───┐
+               │ Caddy │   automatic HTTPS; the only public port
+               └───┬───┘
+   medical.gemmaworx.com → 127.0.0.1:8501
+                   │
+   [ Docker network ]
+     frontend (Streamlit) ⇄ api (FastAPI) ⇄ db (Postgres + pgvector)
+                              │
+                              ▼
+                        DeepSeek API
+```
+
+Every Docker port on the server is published on `127.0.0.1` only.
+Docker writes its own firewall rules and bypasses UFW, so a port
+published on `0.0.0.0` would be reachable from the internet even with
+UFW blocking it. The database port was changed from `0.0.0.0:5433` to
+`127.0.0.1:5433` before deploying: local scripts on the development
+machine still reach it, other machines cannot.
+
+### Moving the data: dump, not re-run
+
+The pipeline (parsing, chunking, embedding 35,800 chunks) was **not**
+re-run on the server: embedding on 2 GB of RAM ran out of memory in
+version 1. The database built locally was copied instead:
+
+```bash
+# development machine
+docker exec medical-rag-db-v2 pg_dump -U raguser -d medical_rag_v2 -Fc -f /tmp/medical_rag_v2.dump
+docker cp medical-rag-db-v2:/tmp/medical_rag_v2.dump ./medical_rag_v2.dump
+scp medical_rag_v2.dump <user>@<server>:~/
+
+# server
+docker cp ~/medical_rag_v2.dump medical-rag-db-v2:/tmp/
+docker exec medical-rag-db-v2 pg_restore -U raguser -d medical_rag_v2 --no-owner /tmp/medical_rag_v2.dump
+```
+
+The dump is 87 MB (compressed custom format). After restoring, the
+server had the same 35,800 chunks, all embedded.
+
+### First deployment
+
+From the server, with the old version still running:
+
+```bash
+git clone https://github.com/AhmedAbdelbaky16/medical-rag-assistant-v2.git
+cd medical-rag-assistant-v2
+cp .env.example .env && chmod 600 .env   # then fill in a new database
+                                         # password and the DeepSeek key
+docker compose build                     # slow part, old version still serving
+docker compose up -d db                  # then restore the dump (above)
+```
+
+Then the switch, which takes seconds:
+
+```bash
+(cd ~/medical-rag-assistant && docker compose stop)   # old version
+docker compose up -d                                  # new version
+```
+
+The new frontend uses the same port (`127.0.0.1:8501`) as the old one,
+so the Caddy configuration did not change.
+
+Secrets on the server were written without showing them on screen: the
+database password is generated with `openssl rand -hex 24`, and the API
+key is pasted with `read -s`. The server's database password is
+different from the development machine's.
+
+### Updating
+
+All changes are made and committed on the development machine; the
+server only pulls:
+
+```bash
+cd ~/medical-rag-assistant-v2
+git pull
+docker compose up -d --build     # `git pull` alone does not update running containers
+```
+
+### Rolling back
+
+The old version's containers were stopped, not removed, and its data
+volume was kept:
+
+```bash
+docker compose down
+(cd ~/medical-rag-assistant && docker compose start)
+```
+
+### Testing
+
+- `/health`: 35,800 chunks, all embedded, provider DeepSeek.
+- `docker ps`: every published port on `127.0.0.1`.
+- Memory with the embedding model loaded: API 295 MB, database 183 MB,
+  frontend 61 MB; about 890 MB of RAM still available, the same as with
+  the old version.
+- In the browser: the overdose question shows the emergency notice
+  above the answer, and the demo works inside the case-study iframe.
+
+### Known limitations
+
+- **No rate limiting.** The cost is capped by a prepaid DeepSeek balance
+  with no automatic top-up: if the balance runs out, answers fail with a
+  readable error, and the emergency notice is still shown.
+- **One small shared server.** One CPU and 2 GB of RAM shared with other
+  services: fine for a demo, slow if many people ask at once, since
+  each question waits for two model calls.
+- **The data is a snapshot.** Loading new labels means re-running the
+  pipeline on the development machine and restoring a new dump.
+- **The containers run as root**, and the frontend image contains
+  libraries only the API needs (Phase 10).
