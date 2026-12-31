@@ -18,7 +18,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: medical_rag_v2
     ports:
-      - "5433:5432"                  # for scripts run from the venv (ask.py, embed_and_load.py)
+      - "127.0.0.1:5433:5432"                  # for scripts run from the venv (ask.py, embed_and_load.py)
     volumes:
       - medical_rag_pgdata_v2:/var/lib/postgresql/data   # keep this name: it holds the data
     healthcheck:
