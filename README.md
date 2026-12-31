@@ -1228,9 +1228,10 @@ docker compose down
 
 ### Known limitations
 
-- **No rate limiting.** The cost is capped by a prepaid DeepSeek balance
-  with no automatic top-up: if the balance runs out, answers fail with a
-  readable error, and the emergency notice is still shown.
+- **No rate limiting.**  The cost is capped twice: a prepaid DeepSeek
+  balance, and a $2 monthly spending limit on the DeepSeek project. When
+  the limit is reached, answers fail with a readable error, and the
+  emergency notice is still shown.
 - **One small shared server.** One CPU and 2 GB of RAM shared with other
   services: fine for a demo, slow if many people ask at once, since
   each question waits for two model calls.
